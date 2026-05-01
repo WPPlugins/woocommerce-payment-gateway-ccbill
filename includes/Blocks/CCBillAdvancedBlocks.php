@@ -205,7 +205,7 @@ final class WC_Gateway_CCBill_Blocks extends AbstractPaymentMethodType {
             if ( is_wp_error( $charge ) || !$charge['subscriptionId']) {
                 
                 if ( is_wp_error( $charge ) ) {
-                    $this->logMessage( 'process_store_api_payment | payment declined.  charge is_wp_error' );
+                    $this->gateway->logMessage( 'process_store_api_payment | payment declined.  charge is_wp_error' );
                     wc_add_notice( 'Payment declined', 'error' );
                 }
                 else {

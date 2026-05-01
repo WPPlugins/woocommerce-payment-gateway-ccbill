@@ -4,7 +4,7 @@
  * Plugin Name: CCBill Payment Gateway for WooCommerce
  * Plugin URI: https://ccbill.com/doc/ccbill-woocommerce-module
  * Description: Accept CCBill payments on your WooCommerce website.
- * Version: 3.0.1
+ * Version: 3.0.2
  * Author: CCBill
  * Author URI: http://www.ccbill.com/
  * License: GPLv2 or later
@@ -1771,6 +1771,7 @@ function wc_gateway_ccbill_init(){
         ];
         
         $postData = [
+            'timeout' => 30,
             'headers' => [
                 'Cache-Control' => 'no-cache',
                 'Authorization' => 'Bearer ' . $authToken,
@@ -1881,6 +1882,7 @@ function wc_gateway_ccbill_init(){
       $encoded_credentials = base64_encode( $username . ':' . $password );
       
       $response = wp_remote_post( $url, [
+          'timeout' => 30,
           'headers' => [
               'Authorization' => 'Basic ' . $encoded_credentials,
               'Content-Type'  => 'application/x-www-form-urlencoded',

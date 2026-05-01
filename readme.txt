@@ -2,8 +2,8 @@
 Contributors: CCBill
 Tags: CCBill, payment, gateway, for WooCommerce
 Requires at least: 6.5.0
-Tested up to: 6.9.1
-Stable tag: 3.0.1
+Tested up to: 6.9.4
+Stable tag: 3.0.2
 License: GPLv2 or later
 License URI: https://ccbill.com/doc/ccbill-woocommerce-module
 
@@ -138,3 +138,6 @@ Subscription support using either integration method will require some account c
 
 = 3.0.1 =
 * Resolved payment error when Woo Subscriptions is not present
+
+= 3.0.2 =
+* Resolved an issue with logging
