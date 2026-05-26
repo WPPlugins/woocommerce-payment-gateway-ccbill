@@ -2,12 +2,12 @@
 Contributors: CCBill
 Tags: CCBill, payment, gateway, for WooCommerce
 Requires at least: 6.5.0
-Tested up to: 6.9.4
-Stable tag: 3.0.2
+Tested up to: 7.0.0
+Stable tag: 3.0.3
 License: GPLv2 or later
 License URI: https://ccbill.com/doc/ccbill-woocommerce-module
 
-Accept CCBill payments on your WooCommerce website.
+Accept CCBill payments on your WooCommerce website. 
 
 == Description ==
 
@@ -141,3 +141,6 @@ Subscription support using either integration method will require some account c
 
 = 3.0.2 =
 * Resolved an issue with logging
+
+= 3.0.3 =
+* Updates for security and reliability
