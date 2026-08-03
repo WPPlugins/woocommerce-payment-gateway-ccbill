@@ -4,7 +4,7 @@
  * Plugin Name: CCBill Payment Gateway for WooCommerce
  * Plugin URI: https://ccbill.com/doc/ccbill-woocommerce-module
  * Description: Accept CCBill payments on your WooCommerce website.
- * Version: 3.0.3
+ * Version: 3.0.4
  * Author: CCBill
  * Author URI: http://www.ccbill.com/
  * License: GPLv2 or later
@@ -1693,10 +1693,18 @@ function wc_gateway_ccbill_init(){
             
             $this->logMessage( 'charge: ' . json_encode($charge) );
             
-            if ( is_wp_error( $charge ) || !$charge['subscriptionId']) {
+            if ( is_wp_error( $charge ) || empty( $charge['subscriptionId'] ) ) {
+                if ( is_wp_error( $charge ) ) {
+                    $errorMessage = $charge->get_error_message();
+                } else {
+                    // Non-error array with no subscriptionId — surface declineText/generalMessage if present
+                    $errorMessage = ! empty( $charge['declineText'] ) ? $charge['declineText']
+                                  : ( ! empty( $charge['generalMessage'] ) ? $charge['generalMessage']
+                                      : __( 'No subscription ID returned from CCBill', 'woocommerce-payment-gateway-ccbill' ) );
+                }
                 $renewal_order->update_status( 'failed',
-                    sprintf( __( 'CCBill renewal failed: %s', 'woocommerce-payment-gateway-ccbill' ), $charge->get_error_message() ) );
-                $this->logMessage( 'charge error: ' . $charge->get_error_message() );
+                    sprintf( __( 'CCBill renewal failed: %s', 'woocommerce-payment-gateway-ccbill' ), $errorMessage ) );
+                $this->logMessage( 'charge error: ' . $errorMessage );
                 return;
             }
            
@@ -2446,7 +2454,7 @@ function wc_gateway_ccbill_init(){
       foreach ( $renewalOrders as $renewalOrderId ) {
           $order = wc_get_order( $renewalOrderId );
           
-          if ( $order && in_array( $order->get_status(), [ 'pending', 'failed', 'on-hold' ], true ) && $order->get_total() == $amount ) {
+          if ( $order && in_array( $order->get_status(), [ 'pending', 'failed', 'on-hold' ], true ) && (float) $order->get_total() === (float) $billedAmount ) {
               $renewalOrder = $order;              
               
               $this->logMessage( 'ccbill | process_ccbill_rebill_post | Existing renewal order found: ' . $renewalOrderId );
@@ -2457,10 +2465,34 @@ function wc_gateway_ccbill_init(){
       
       // If no renewal order exists, create one
       if ( ! $renewalOrder ) {
-        
+
          $this->logMessage( 'ccbill | process_ccbill_rebill_post | An existing renewal order was not found.  Createing a new one...' );
-        
-          $renewalOrder = wcs_create_renewal_order( $subscription );
+
+          // wcs_create_renewal_order() internally moves the subscription to on-hold.
+          // If the subscription is already on-hold (e.g. a prior scheduled-payment
+          // attempt failed and CCBill rebilled anyway), that transition throws
+          // "Pending renewal order was not created..." — fall back to the most
+          // recent renewal order on this subscription so we can still mark it paid.
+          try {
+              $renewalOrder = wcs_create_renewal_order( $subscription );
+          } catch ( Exception $ex ) {
+              $this->logMessage( 'ccbill | process_ccbill_rebill_post | wcs_create_renewal_order threw: ' . $ex->getMessage() . '. Falling back to the most recent renewal order.' );
+              $renewalOrder = null;
+              foreach ( $renewalOrders as $candidateId ) {
+                  $candidate = wc_get_order( $candidateId );
+                  if ( $candidate && ( ! $renewalOrder || $candidate->get_date_created() > $renewalOrder->get_date_created() ) ) {
+                      $renewalOrder = $candidate;
+                  }
+              }
+              if ( ! $renewalOrder ) {
+                  $this->logMessage( 'ccbill | process_ccbill_rebill_post | No fallback renewal order available.  Exiting.' );
+                  status_header( 500 );
+                  echo 'failed to create renewal order and no existing renewal order available';
+                  return;
+              }
+              $this->logMessage( 'ccbill | process_ccbill_rebill_post | Falling back to renewal order ' . $renewalOrder->get_id() );
+          }
+
           if ( is_wp_error( $renewalOrder ) ) {
             $this->logMessage( 'ccbill | process_ccbill_rebill_post | An error occurred while creating a renewal order.  Exiting.' );
               // fail so we can retry later
@@ -2472,7 +2504,7 @@ function wc_gateway_ccbill_init(){
           $renewalOrder->set_currency( $wooCurrency );
           $renewalOrder->set_total( $billedAmount );
           $renewalOrder->save();
-          
+
           $this->logMessage( 'ccbill | process_ccbill_rebill_post | Renewal order created: ' . $renewalOrder->get_id() );
       }
       
