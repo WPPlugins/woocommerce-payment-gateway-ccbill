@@ -4,7 +4,7 @@
  * Plugin Name: CCBill Payment Gateway for WooCommerce
  * Plugin URI: https://ccbill.com/doc/ccbill-woocommerce-module
  * Description: Accept CCBill payments on your WooCommerce website.
- * Version: 3.0.4
+ * Version: 3.0.5
  * Author: CCBill
  * Author URI: http://www.ccbill.com/
  * License: GPLv2 or later
@@ -97,10 +97,21 @@ function wc_gateway_ccbill_init(){
         'products'
       );
       
+      // NOTE on subscription_suspension for FlexForms:
+      // CCBill's DataLink API has no pause/suspend primitive and no way to
+      // reschedule a rebill date earlier once pushed out, so a WC "Suspend"
+      // action on a FlexForms subscription is LOCAL-ONLY — CCBill will keep
+      // billing on schedule and the next Rebill_Post IPN will re-activate the
+      // subscription via payment_complete(). This flag is declared anyway so
+      // that WC Subscriptions' renewal-day housekeeping (which unconditionally
+      // moves the subscription to on-hold before creating the renewal order)
+      // can complete without throwing "Unable to change subscription status
+      // to on-hold" on every renewal.
       $this->supports_flexforms_integration = array(
         'products',
         'subscriptions',
-        'subscription_cancellation', 
+        'subscription_cancellation',
+        'subscription_suspension',
       );
               
       $this->supports_advanced_integration = array(
