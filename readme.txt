@@ -2,8 +2,8 @@
 Contributors: CCBill
 Tags: CCBill, payment, gateway, for WooCommerce
 Requires at least: 6.5.0
-Tested up to: 7.0.2
-Stable tag: 3.0.5
+Tested up to: 7.1.2
+Stable tag: 3.0.6
 License: GPLv2 or later
 License URI: https://ccbill.com/doc/ccbill-woocommerce-module
 
@@ -150,3 +150,17 @@ Subscription support using either integration method will require some account c
 
 = 3.0.5 =
 * Added suspension support to resolve bug with subscription renewals
+
+= 3.0.5 =
+* Added suspension support to resolve bug with subscription renewals
+
+= 3.0.6 =
+* Suspend & resume for FlexForms subscriptions: putting a subscription On hold now cancels billing at CCBill; reactivating charges the customer for the current period and creates a new, linked CCBill subscription. Failed reactivations revert to On hold and trigger an admin notice.
+* Free trial ($0 initial price) support: zero-total subscription checkouts now work in both Advanced and FlexForms modes (FlexForms requires CCBill to enable $0 initial pricing on the account). Zero-total carts without a recurring component are declined gracefully instead of crashing.
+* Automatic recovery of timed-out charges: when a charge request to CCBill times out, the plugin now verifies with CCBill whether the charge actually completed: confirmed charges complete the order without charging again; unverifiable attempts block further charging on that order until resolved, preventing duplicate charges from customer retries or renewal re-runs.
+* Payment notifications (IPNs) that are received but rejected (ex: security digest mismatch from an incorrect Salt setting or an amount mismatch) now leave a diagnostic note on the order explaining why it was not marked as paid and how to resolve it.
+* Checkout now shows a clear "do not retry" message when a payment outcome could not be confirmed, instead of a generic "Payment declined" message.
+* Subscriptions using FlexForms can now be suspended and reactivated from both the admin and the customer account page (added missing subscription_suspension/subscription_reactivation support flags; also fixes a "Unable to change subscription status" error logged on every FlexForms renewal).
+* CCBill-side cancellation failures are now verified via DataLink (when active) before being reported, avoiding false failures when the cancellation actually succeeded.
+* Fixed subscription billing periods being wrong for terms of one month or longer (e.g. annual terms sent as 0 days) due to incorrect php date-interval math.
+* Fixed a fatal error ("critical error on this website") when checking out with a $0 cart, and on several other payment-failure paths.

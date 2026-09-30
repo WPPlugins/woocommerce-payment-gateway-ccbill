@@ -205,8 +205,17 @@ final class WC_Gateway_CCBill_Blocks extends AbstractPaymentMethodType {
             if ( is_wp_error( $charge ) || !$charge['subscriptionId']) {
                 
                 if ( is_wp_error( $charge ) ) {
-                    $this->gateway->logMessage( 'process_store_api_payment | payment declined.  charge is_wp_error' );
-                    wc_add_notice( 'Payment declined', 'error' );
+                    $this->gateway->logMessage( 'process_store_api_payment | payment declined.  charge is_wp_error.  code: ' . $charge->get_error_code() );
+
+                    // An ambiguous timeout means the charge MAY have gone through.
+                    // Telling the customer "declined" invites an immediate retry,
+                    // which is exactly what would cause a double charge.
+                    if ( $charge->get_error_code() === 'ccbill_ambiguous_timeout' ) {
+                        wc_add_notice( __( 'We could not confirm whether your payment was processed. Please do not submit your payment again. Wait a few minutes, then refresh this page - if the problem persists, contact us before retrying.', 'woocommerce-payment-gateway-ccbill' ), 'error' );
+                    }
+                    else {
+                        wc_add_notice( 'Payment declined', 'error' );
+                    }
                 }
                 else {
                     if ($charge['declineText'])

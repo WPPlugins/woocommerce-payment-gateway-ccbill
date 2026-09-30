@@ -4,7 +4,7 @@
  * Plugin Name: CCBill Payment Gateway for WooCommerce
  * Plugin URI: https://ccbill.com/doc/ccbill-woocommerce-module
  * Description: Accept CCBill payments on your WooCommerce website.
- * Version: 3.0.5
+ * Version: 3.0.6
  * Author: CCBill
  * Author URI: http://www.ccbill.com/
  * License: GPLv2 or later
@@ -81,6 +81,15 @@ function wc_gateway_ccbill_init(){
     var $advanced_integration;
     var $paymentaction;
     // var $test_mode;
+
+    // Set while the gateway itself is driving a subscription status change, so the
+    // woocommerce_subscription_status_updated handler does not act on its own writes.
+    private $suppress_status_handler = false;
+
+    // WooCommerce constructs gateway objects more than once per request (main registry,
+    // Blocks integration).  Guard so the subscription-status hook is only registered by
+    // the first instance; otherwise every status change is handled twice.
+    private static $status_hook_registered = false;
     
     /**
      * Constructor for the gateway.
@@ -97,21 +106,21 @@ function wc_gateway_ccbill_init(){
         'products'
       );
       
-      // NOTE on subscription_suspension for FlexForms:
-      // CCBill's DataLink API has no pause/suspend primitive and no way to
-      // reschedule a rebill date earlier once pushed out, so a WC "Suspend"
-      // action on a FlexForms subscription is LOCAL-ONLY — CCBill will keep
-      // billing on schedule and the next Rebill_Post IPN will re-activate the
-      // subscription via payment_complete(). This flag is declared anyway so
-      // that WC Subscriptions' renewal-day housekeeping (which unconditionally
-      // moves the subscription to on-hold before creating the renewal order)
-      // can complete without throwing "Unable to change subscription status
-      // to on-hold" on every renewal.
+      // NOTE on suspend/resume for FlexForms:
+      // CCBill has no pause primitive, so suspend is implemented as a CCBill-side
+      // cancellation (suspendCCBillSubscription) and resume as a
+      // chargeByPreviousTransactionId call that creates a new, linked CCBill
+      // subscription (resumeCCBillSubscription).  subscription_suspension is also
+      // required by WC Subscriptions' renewal-day housekeeping, which moves the
+      // subscription to on-hold before creating the renewal order;
+      // subscription_reactivation is required for the on-hold -> active
+      // transition (Reactivate action / status dropdown) to be offered at all.
       $this->supports_flexforms_integration = array(
         'products',
         'subscriptions',
         'subscription_cancellation',
         'subscription_suspension',
+        'subscription_reactivation',
       );
               
       $this->supports_advanced_integration = array(
@@ -237,19 +246,75 @@ function wc_gateway_ccbill_init(){
             add_action( 'woocommerce_subscriptions_changed_failing_payment_method_' . $this->id, array( $this, 'update_failing_payment_method' ), 10, 2 );
         }
         
+        if ( ! self::$status_hook_registered ) {
+        self::$status_hook_registered = true;
         add_action( 'woocommerce_subscription_status_updated', function( $subscription, $newStatus, $oldStatus ) {
-          
-          $this->logMessage("woocommerce_subscription_status_updated hit.  new status = " . $newStatus);
-          
-          // If this is not one of the statuses we're interested in, cancel
-          if ( $newStatus !== 'cancelled' && $newStatus !== 'pending-cancel' && $newStatus !== 'pending-cancellation' && $newStatus !== 'expired' ) {
-            $this->logMessage("woocommerce_subscription_status_updated | this status is not one we handle.  Exiting.");
-              return;
+
+          $this->logMessage("woocommerce_subscription_status_updated hit.  new status = " . $newStatus . "; old status = " . $oldStatus);
+
+          // Ignore status changes this gateway is making itself.
+          if ( $this->suppress_status_handler ) {
+            $this->logMessage("woocommerce_subscription_status_updated | change originated from this gateway.  Exiting.");
+            return;
           }
-          
-          $this->logMessage("woocommerce_subscription_status_updated | triggering cancellation of subscription " . $subscription->get_id());
+
+          // This hook fires for every subscription on the site, not just ours.
+          if ( $subscription->get_payment_method() !== $this->id ) {
+            $this->logMessage("woocommerce_subscription_status_updated | subscription " . $subscription->get_id() . " uses payment method '" . $subscription->get_payment_method() . "', not this gateway.  Exiting.");
+            return;
+          }
+
+          $cancellationStatuses = array( 'cancelled', 'pending-cancel', 'pending-cancellation', 'expired' );
+
+          if ( in_array( $newStatus, $cancellationStatuses, true ) ) {
+
+            // If we suspended this subscription earlier, CCBill has already been told
+            // to stop billing; cancelling again would just log a -2 error.
+            if ( $subscription->get_meta( '_ccbill_prev_subscription_id' ) ) {
+              $this->logMessage("woocommerce_subscription_status_updated | subscription " . $subscription->get_id() . " was suspended, so CCBill billing is already cancelled.  Clearing suspend markers.");
+              $subscription->delete_meta_data( '_ccbill_prev_subscription_id' );
+              $subscription->delete_meta_data( '_ccbill_resume_error' );
+              $subscription->delete_meta_data( '_ccbill_resume_ambiguous' );
+              $subscription->save();
+              return;
+            }
+
+            $this->logMessage("woocommerce_subscription_status_updated | triggering cancellation of subscription " . $subscription->get_id());
             $this->triggerCCBillCancellation($subscription);
+            return;
+          }
+
+          // Suspend / resume are only meaningful for FlexForms, where CCBill drives
+          // the billing schedule itself.  In advanced mode this gateway initiates every
+          // charge, so an on-hold subscription simply stops being charged locally.
+          if ( $this->advanced_integration || ! $this->is_flexform ) {
+            $this->logMessage("woocommerce_subscription_status_updated | not FlexForms mode; no CCBill-side action needed for status '" . $newStatus . "'.  Exiting.");
+            return;
+          }
+
+          if ( $newStatus === 'on-hold' ) {
+
+            // WC Subscriptions parks a subscription on-hold as part of its own renewal
+            // housekeeping.  Only an admin/customer-initiated hold is a real suspend.
+            if ( $this->isScheduledRenewalContext() ) {
+              $this->logMessage("woocommerce_subscription_status_updated | on-hold set during scheduled renewal processing, not an explicit suspend.  Exiting.");
+              return;
+            }
+
+            $this->logMessage("woocommerce_subscription_status_updated | suspending subscription " . $subscription->get_id() . " at CCBill.");
+            $this->suspendCCBillSubscription( $subscription );
+            return;
+          }
+
+          if ( $newStatus === 'active' && $subscription->get_meta( '_ccbill_prev_subscription_id' ) ) {
+            $this->logMessage("woocommerce_subscription_status_updated | reactivating subscription " . $subscription->get_id() . " at CCBill.");
+            $this->resumeCCBillSubscription( $subscription );
+            return;
+          }
+
+          $this->logMessage("woocommerce_subscription_status_updated | this status is not one we handle.  Exiting.");
         }, 10, 3 );
+        }// end if status hook not yet registered
         
       } else {
         add_action( 'woocommerce_update_options_payment_gateways', array( $this, 'process_admin_options' ) );
@@ -298,6 +363,140 @@ function wc_gateway_ccbill_init(){
             $url
         );
     }
+
+    /**
+     * True when DataLink credentials are configured.  DataLink is required for
+     * FlexForms subscription management (suspend / resume / cancel at CCBill);
+     * advanced-integration installs may legitimately leave it blank.
+     */
+    public function hasDatalinkCredentials () {
+        return ! empty( trim( (string) $this->datalink_username ) )
+            && ! empty( trim( (string) $this->datalink_password ) );
+    }
+
+    /**
+     * Build a request URL for CCBill's billing API (bill.ccbill.com/jpost/billingApi.cgi).
+     * This is a different endpoint from DataLink's subscriptionManagement.cgi but uses
+     * the same DataLink Services Suite credentials.
+     *
+     * @param string $action  billingApi action name
+     * @param array  $params  additional query parameters
+     */
+    public function getCCBillBillingApiUrl ($action, $params = array()) {
+
+        $baseParams = array(
+            'action'   => $action,
+            'username' => html_entity_decode( $this->datalink_username ),
+            'password' => html_entity_decode( $this->datalink_password ),
+        );
+
+        return 'https://bill.ccbill.com/jpost/billingApi.cgi?' . http_build_query( array_merge( $baseParams, $params ) );
+    }
+
+    /**
+     * Parse a CCBill billingApi.cgi CSV response.
+     *
+     * In practice the endpoint answers in the same two-row header format as
+     * DataLink responses:
+     *
+     *   "approved","subscriptionId"
+     *   "1","0126230201000014535"
+     *
+     * The docs also describe a single-row positional form, which is kept as a
+     * fallback:  approved: "1","<subId>"  denied: "0","<denialId>","<code>","<text>"
+     * error: "-1"
+     *
+     * @return array {approved:bool, subscriptionId:string, declineCode:string, declineText:string, raw:string}
+     */
+    public function parseCCBillBillingApiResult ($body) {
+
+        $result = array(
+            'approved'       => false,
+            'subscriptionId' => '',
+            'declineCode'    => '',
+            'declineText'    => '',
+            'raw'            => trim( (string) $body ),
+        );
+
+        $rows = array_values( array_filter(
+            array_map( 'trim', explode( "\n", trim( (string) $body ) ) ),
+            'strlen'
+        ) );
+
+        if ( empty( $rows ) ) {
+            return $result;
+        }
+
+        $parseRow = function ( $row ) {
+            return array_map(
+                function ( $field ) { return trim( trim( $field ), '"' ); },
+                explode( ',', $row )
+            );
+        };
+
+        if ( count( $rows ) >= 2 ) {
+            // Header-row format: row 0 = field names, row 1 = values.
+            $keys   = $parseRow( $rows[0] );
+            $values = $parseRow( $rows[1] );
+            $assoc  = array();
+            foreach ( $keys as $i => $key ) {
+                $assoc[ $key ] = isset( $values[ $i ] ) ? $values[ $i ] : '';
+            }
+
+            $result['approved']       = isset( $assoc['approved'] ) && $assoc['approved'] === '1';
+            $result['subscriptionId'] = isset( $assoc['subscriptionId'] ) ? $assoc['subscriptionId'] : '';
+            $result['declineCode']    = isset( $assoc['declineCode'] ) ? $assoc['declineCode'] : '';
+            $result['declineText']    = isset( $assoc['declineText'] ) ? $assoc['declineText'] : '';
+            return $result;
+        }
+
+        // Single-row positional fallback.
+        $fields = $parseRow( $rows[0] );
+
+        $result['approved'] = isset( $fields[0] ) && $fields[0] === '1';
+
+        if ( $result['approved'] ) {
+            $result['subscriptionId'] = isset( $fields[1] ) ? $fields[1] : '';
+        } else {
+            // Denied responses carry denialId in [1]; -1 error responses have nothing further.
+            $result['declineCode'] = isset( $fields[2] ) ? $fields[2] : '';
+            $result['declineText'] = isset( $fields[3] ) ? $fields[3] : '';
+        }
+
+        return $result;
+    }
+
+    /**
+     * True when the current request is WC Subscriptions' own scheduled renewal
+     * housekeeping, which moves a subscription to on-hold before creating the
+     * renewal order.  We must not treat that as an admin-initiated suspend.
+     */
+    private function isScheduledRenewalContext () {
+        return did_action( 'woocommerce_scheduled_subscription_payment' ) > 0
+            || did_action( 'woocommerce_scheduled_subscription_payment_' . $this->id ) > 0
+            || did_action( 'woocommerce_scheduled_subscription_payment_retry' ) > 0
+            || ( function_exists( 'wcs_is_scheduled_action_context' ) && wcs_is_scheduled_action_context() );
+    }
+
+    /**
+     * Convert a subscription's billing period/interval into whole days, which is
+     * the only unit CCBill's billing API accepts.
+     */
+    private function getSubscriptionIntervalInDays ( $subscription ) {
+
+        $period   = $subscription->get_billing_period();
+        $interval = max( 1, (int) $subscription->get_billing_interval() );
+
+        switch ( $period ) {
+            case 'day':   $daysPerPeriod = 1;   break;
+            case 'week':  $daysPerPeriod = 7;   break;
+            case 'month': $daysPerPeriod = 30;  break;
+            case 'year':  $daysPerPeriod = 365; break;
+            default:      $daysPerPeriod = 30;  break;
+        }
+
+        return $daysPerPeriod * $interval;
+    }
     
     public function triggerCCBillCancellation ( $subscription ) {
       
@@ -309,12 +508,20 @@ function wc_gateway_ccbill_init(){
       
       // If the order status is currently being updated by CCBill, leave it alone
       if ($ccbillSyncing != null && $ccbillSyncing > 0) {
-        $this->logMessage("CCBill Sync in progress.  Exiting.");     
+        $this->logMessage("CCBill Sync in progress.  Exiting.");
         return;
       }
-      
-      $this->logMessage("triggerCCBillCancellation | ccbill subscription ID: $ccbillSubscriptionId"); 
-      
+
+      // DataLink is only required for FlexForms subscriptions.  In any other
+      // configuration a CCBill-side cancellation is best-effort - skip quietly
+      // rather than issuing a request with empty credentials.
+      if ( ! $this->hasDatalinkCredentials() ) {
+        $this->logMessage("triggerCCBillCancellation | DataLink credentials are not configured.  Skipping CCBill-side cancellation.");
+        return false;
+      }
+
+      $this->logMessage("triggerCCBillCancellation | ccbill subscription ID: $ccbillSubscriptionId");
+
       $url = $this->getCCBillDatalinkUrl('cancelSubscription', $ccbillSubscriptionId);
 
       $this->logMessage("triggerCCBillCancellation hit.  Issuing request: " . $this->getRedactedDatalinkUrl($url));
@@ -333,7 +540,7 @@ function wc_gateway_ccbill_init(){
           
           $resultValues = $this->parseCCBillDataLinkResult($body);
           
-          return $resultValues["results"] == "1";
+          return isset( $resultValues["results"] ) && $resultValues["results"] == "1";
       }
     }
     
@@ -351,8 +558,17 @@ function wc_gateway_ccbill_init(){
         return;
       }
       
-      $this->logMessage("ccbillSubscriptionIsActive | ccbill subscription ID: $ccbillSubscriptionId"); 
-      
+      // Without DataLink credentials the remote status cannot be verified.
+      // Callers treat false as "not verifiable" and reject - which is only
+      // reachable in a misconfigured FlexForms-subscriptions store or an
+      // anomalous IPN, both of which should be rejected anyway.
+      if ( ! $this->hasDatalinkCredentials() ) {
+        $this->logMessage("ccbillSubscriptionIsActive | DataLink credentials are not configured.  Cannot verify remote subscription status.");
+        return false;
+      }
+
+      $this->logMessage("ccbillSubscriptionIsActive | ccbill subscription ID: $ccbillSubscriptionId");
+
       $url = $this->getCCBillDatalinkUrl('viewSubscriptionStatus', $ccbillSubscriptionId);
 
       $this->logMessage("ccbillSubscriptionIsActive hit.  Issuing request: " . $this->getRedactedDatalinkUrl($url));
@@ -373,24 +589,326 @@ function wc_gateway_ccbill_init(){
           
           $this->logMessage("ccbillSubscriptionIsActive | Result data: " . json_encode($resultValues));
           
-          return $resultValues['subscriptionStatus'] == "1" || $resultValues['subscriptionStatus'] == "2";
+          return isset( $resultValues['subscriptionStatus'] )
+              && ( $resultValues['subscriptionStatus'] == "1" || $resultValues['subscriptionStatus'] == "2" );
       }
     }
     
     public function parseCCBillDataLinkResult ($body) {
-      
-      $rows = explode("\n", $body);
-      
+
+      $rows = array_values( array_filter(
+          array_map( 'trim', explode( "\n", (string) $body ) ),
+          'strlen'
+      ) );
+
+      // Error responses (bad credentials, malformed request) can be a single
+      // row or empty - there are no key/value pairs to extract.
+      if ( count( $rows ) < 2 ) {
+          return [];
+      }
+
       $keys = explode(",", $rows[0]);
       $values = explode(",", $rows[1]);
-      
+
       $resultValues = [];
-      
+
       for ($i = 0; $i < count($keys); $i++) {
-          $resultValues[trim($keys[$i], "\"")] = trim($values[$i], "\"");
+          $resultValues[trim($keys[$i], "\"")] = isset( $values[$i] ) ? trim($values[$i], "\"") : '';
       }
-      
-      return $resultValues;      
+
+      return $resultValues;
+    }
+
+    /**
+     * Ask DataLink for a subscription's current status at CCBill.
+     *
+     * Unlike ccbillSubscriptionIsActive(), this distinguishes "CCBill says it is
+     * inactive" from "we could not get an answer", which matters when we are
+     * verifying whether an ambiguous cancellation actually landed.
+     *
+     * @return string 'active' | 'inactive' | 'unknown'
+     */
+    public function getCCBillSubscriptionStatus ( $subscription ) {
+
+        $ccbillSubscriptionId = $subscription->get_meta( '_ccbill_subscription_id' );
+
+        if ( empty( $ccbillSubscriptionId ) || ! $this->hasDatalinkCredentials() ) {
+            return 'unknown';
+        }
+
+        $url = $this->getCCBillDatalinkUrl( 'viewSubscriptionStatus', $ccbillSubscriptionId );
+
+        $this->logMessage( 'getCCBillSubscriptionStatus | issuing request: ' . $this->getRedactedDatalinkUrl( $url ) );
+
+        $response = wp_remote_get( $url, array( 'timeout' => 30 ) );
+
+        if ( is_wp_error( $response ) ) {
+            $this->logMessage( 'getCCBillSubscriptionStatus | request failed: ' . $response->get_error_message() );
+            return 'unknown';
+        }
+
+        $body         = wp_remote_retrieve_body( $response );
+        $resultValues = $this->parseCCBillDataLinkResult( $body );
+
+        $this->logMessage( 'getCCBillSubscriptionStatus | response: ' . json_encode( $resultValues ) );
+
+        if ( ! isset( $resultValues['subscriptionStatus'] ) || $resultValues['subscriptionStatus'] === '' ) {
+            return 'unknown';
+        }
+
+        return ( $resultValues['subscriptionStatus'] == '1' || $resultValues['subscriptionStatus'] == '2' )
+            ? 'active'
+            : 'inactive';
+    }
+
+    /**
+     * Suspend a subscription at CCBill.
+     *
+     * CCBill has no pause primitive, so a suspend is implemented as a cancellation
+     * at CCBill plus a record of the cancelled subscription ID.  Resuming later
+     * calls chargeByPreviousTransactionId against that stored ID, which creates a
+     * new CCBill subscription linked to the old one in CCBill's admin.
+     *
+     * @return bool true when CCBill was successfully told to stop billing
+     */
+    public function suspendCCBillSubscription ( $subscription ) {
+
+        // Idempotency: if the suspend marker is already present this subscription is
+        // suspended (or a suspend is mid-flight); do not cancel at CCBill again or
+        // risk a failed redundant cancel wiping the resume marker.
+        if ( $subscription->get_meta( '_ccbill_prev_subscription_id' ) ) {
+            $this->logMessage( 'suspendCCBillSubscription | subscription ' . $subscription->get_id() . ' is already suspended.  Exiting.' );
+            return true;
+        }
+
+        $ccbillSubscriptionId = $subscription->get_meta( '_ccbill_subscription_id' );
+
+        if ( empty( $ccbillSubscriptionId ) ) {
+            $this->logMessage( 'suspendCCBillSubscription | subscription ' . $subscription->get_id() . ' has no CCBill subscription ID.  Nothing to suspend.' );
+            return false;
+        }
+
+        if ( ! $this->hasDatalinkCredentials() ) {
+            $this->logMessage( 'suspendCCBillSubscription | DataLink credentials are not configured.  Suspension is local only; CCBill will continue to bill.' );
+            $subscription->add_order_note( __( 'Suspended in WooCommerce only. DataLink credentials are not configured, so CCBill was not told to stop billing and will continue to charge this subscription.', 'woocommerce-payment-gateway-ccbill' ) );
+            return false;
+        }
+
+        // Record which CCBill subscription we are suspending before we cancel it, so
+        // resume can charge against it and so our own cancellation IPN is recognised.
+        $subscription->update_meta_data( '_ccbill_prev_subscription_id', $ccbillSubscriptionId );
+        $subscription->save();
+
+        $this->logMessage( 'suspendCCBillSubscription | cancelling CCBill subscription ' . $ccbillSubscriptionId . ' to suspend WC subscription ' . $subscription->get_id() );
+
+        $cancelled = $this->triggerCCBillCancellation( $subscription );
+
+        if ( ! $cancelled ) {
+            // The cancel request failed at our end, but it may still have reached
+            // CCBill (a timeout after the request was received, for example).  We
+            // know the subscription ID, so DataLink can answer definitively.
+            $remoteStatus = $this->getCCBillSubscriptionStatus( $subscription );
+
+            if ( $remoteStatus === 'inactive' ) {
+                $this->logMessage( 'suspendCCBillSubscription | cancel request errored but DataLink confirms subscription ' . $ccbillSubscriptionId . ' is inactive at CCBill.  Treating suspend as successful.' );
+                $cancelled = true;
+            } else {
+                $this->logMessage( 'suspendCCBillSubscription | cancel request errored and DataLink reports status "' . $remoteStatus . '" for ' . $ccbillSubscriptionId . '.' );
+            }
+        }
+
+        if ( ! $cancelled ) {
+            $this->logMessage( 'suspendCCBillSubscription | CCBill cancellation failed for subscription ' . $subscription->get_id() . '.  Clearing suspend markers.' );
+            $subscription->delete_meta_data( '_ccbill_prev_subscription_id' );
+            $subscription->save();
+            $subscription->add_order_note( __( 'Suspended in WooCommerce, but CCBill did not accept the cancellation request. CCBill may continue to bill this subscription.', 'woocommerce-payment-gateway-ccbill' ) );
+            return false;
+        }
+
+        $subscription->add_order_note( sprintf(
+            /* translators: %s: CCBill subscription ID */
+            __( 'Suspended. CCBill subscription %s cancelled; billing will resume under a new linked CCBill subscription if this subscription is reactivated.', 'woocommerce-payment-gateway-ccbill' ),
+            $ccbillSubscriptionId
+        ) );
+
+        return true;
+    }
+
+    /**
+     * Resume a subscription previously suspended by suspendCCBillSubscription().
+     *
+     * Calls chargeByPreviousTransactionId against the stored (cancelled) CCBill
+     * subscription ID, which bills the customer immediately and creates a new
+     * CCBill subscription for the ongoing schedule.
+     *
+     * @return bool true when a new CCBill subscription was created
+     */
+    public function resumeCCBillSubscription ( $subscription ) {
+
+        $previousSubscriptionId = $subscription->get_meta( '_ccbill_prev_subscription_id' );
+
+        if ( empty( $previousSubscriptionId ) ) {
+            // Not suspended by us — nothing to reactivate at CCBill.
+            return false;
+        }
+
+        // A previous reactivation attempt timed out, so CCBill may have created a
+        // subscription and charged the customer without us learning its ID.  Refuse
+        // to charge again until a human has checked; retrying blind double-charges.
+        if ( $subscription->get_meta( '_ccbill_resume_ambiguous' ) ) {
+            $this->logMessage( 'resumeCCBillSubscription | previous attempt was ambiguous (timeout).  Refusing to retry automatically for subscription ' . $subscription->get_id() );
+            $this->recordResumeFailure( $subscription, __( 'A previous reactivation attempt timed out, so CCBill may already have created a new subscription and charged the customer. Check the CCBill admin transaction list for a subscription created around the time of that attempt. If one exists: put its ID in the _ccbill_subscription_id custom field, delete the _ccbill_prev_subscription_id, _ccbill_resume_error and _ccbill_resume_ambiguous fields, then set the subscription to Active. If none exists: delete the _ccbill_resume_ambiguous field and reactivate again.', 'woocommerce-payment-gateway-ccbill' ) );
+            return false;
+        }
+
+        if ( ! $this->hasDatalinkCredentials() ) {
+            $this->recordResumeFailure( $subscription, __( 'DataLink credentials are not configured.', 'woocommerce-payment-gateway-ccbill' ) );
+            return false;
+        }
+
+        $intervalInDays = $this->getSubscriptionIntervalInDays( $subscription );
+        $amount         = number_format( (float) $subscription->get_total(), 2, '.', '' );
+        $currencyCode   = $this->get_ccbill_currency_code( $subscription->get_currency() );
+        $newSubacc      = ! empty( $this->sub_account_no_recurring ) ? $this->sub_account_no_recurring : $this->sub_account_no;
+
+        $url = $this->getCCBillBillingApiUrl( 'chargeByPreviousTransactionId', array(
+            'subscriptionId'       => $previousSubscriptionId,
+            'clientAccnum'         => $this->account_no,
+            'newClientAccnum'      => $this->account_no,
+            'newClientSubacc'      => $newSubacc,
+            'sharedAuthentication' => 1,
+            'initialPrice'         => $amount,
+            'initialPeriod'        => $intervalInDays,
+            'recurringPrice'       => $amount,
+            'recurringPeriod'      => $intervalInDays,
+            'rebills'              => 99,
+            'currencyCode'         => $currencyCode,
+        ) );
+
+        $this->logMessage( 'resumeCCBillSubscription | issuing request: ' . $this->getRedactedDatalinkUrl( $url ) );
+
+        // This call can legitimately take up to 60s; keep PHP from killing the
+        // admin request mid-flight (the charge would land but the page would 500).
+        if ( function_exists( 'set_time_limit' ) ) {
+            @set_time_limit( 120 );
+        }
+
+        $response = wp_remote_get( $url, array( 'timeout' => 60 ) );
+
+        if ( is_wp_error( $response ) ) {
+
+            $errorMessage = $response->get_error_message();
+            $this->logMessage( 'resumeCCBillSubscription | request failed: ' . $errorMessage );
+
+            // A timeout is ambiguous: the request may have reached CCBill and created
+            // a subscription whose ID we never received.  Flag it so the next resume
+            // attempt is blocked until a human reconciles against the CCBill admin.
+            // Connection/DNS failures are unambiguous - the request never got there.
+            if ( stripos( $errorMessage, 'timed out' ) !== false || stripos( $errorMessage, 'timeout' ) !== false ) {
+                $subscription->update_meta_data( '_ccbill_resume_ambiguous', gmdate( 'Y-m-d H:i:s' ) . ' UTC' );
+                $subscription->save();
+                $this->recordResumeFailure( $subscription, sprintf(
+                    /* translators: %s: network error message */
+                    __( '%s. IMPORTANT: CCBill may still have created a new subscription and charged the customer. Check the CCBill admin transaction list before reactivating again - automatic retry is now blocked for this subscription until the _ccbill_resume_ambiguous custom field is removed.', 'woocommerce-payment-gateway-ccbill' ),
+                    $errorMessage
+                ) );
+            } else {
+                $this->recordResumeFailure( $subscription, $errorMessage );
+            }
+
+            return false;
+        }
+
+        $body   = wp_remote_retrieve_body( $response );
+        $result = $this->parseCCBillBillingApiResult( $body );
+
+        $this->logMessage( 'resumeCCBillSubscription | response: ' . $body . '; parsed: ' . json_encode( $result ) );
+
+        if ( ! $result['approved'] || empty( $result['subscriptionId'] ) ) {
+            $reason = ! empty( $result['declineText'] ) ? $result['declineText']
+                    : ( ! empty( $result['declineCode'] ) ? 'decline code ' . $result['declineCode'] : 'CCBill response: ' . $result['raw'] );
+            $this->recordResumeFailure( $subscription, $reason );
+            return false;
+        }
+
+        // Point the subscription at the new CCBill subscription and clear suspend state.
+        $subscription->update_meta_data( '_ccbill_subscription_id', $result['subscriptionId'] );
+        $subscription->delete_meta_data( '_ccbill_prev_subscription_id' );
+        $subscription->delete_meta_data( '_ccbill_resume_error' );
+        $subscription->delete_meta_data( '_ccbill_resume_ambiguous' );
+        $subscription->save();
+
+        $subscription->add_order_note( sprintf(
+            /* translators: 1: new CCBill subscription ID, 2: previous CCBill subscription ID */
+            __( 'Reactivated. New CCBill subscription %1$s created from previous subscription %2$s; the customer has been charged for the current billing period.', 'woocommerce-payment-gateway-ccbill' ),
+            $result['subscriptionId'],
+            $previousSubscriptionId
+        ) );
+
+        $this->logMessage( 'resumeCCBillSubscription | subscription ' . $subscription->get_id() . ' reactivated as CCBill subscription ' . $result['subscriptionId'] );
+
+        return true;
+    }
+
+    /**
+     * Roll a failed reactivation back to on-hold and leave a trail for the admin.
+     */
+    private function recordResumeFailure ( $subscription, $reason ) {
+
+        $this->logMessage( 'resumeCCBillSubscription | reactivation failed for subscription ' . $subscription->get_id() . ': ' . $reason );
+
+        $subscription->update_meta_data( '_ccbill_resume_error', $reason );
+        $subscription->save();
+
+        $subscription->add_order_note( sprintf(
+            /* translators: %s: failure reason returned by CCBill */
+            __( 'Reactivation failed: %s. The subscription has been returned to On hold and CCBill is not billing it.', 'woocommerce-payment-gateway-ccbill' ),
+            $reason
+        ) );
+
+        // Put the subscription back on hold without re-entering our own handler.
+        if ( $subscription->get_status() !== 'on-hold' ) {
+            $this->suppress_status_handler = true;
+            try {
+                $subscription->update_status( 'on-hold', __( 'CCBill reactivation failed.', 'woocommerce-payment-gateway-ccbill' ) );
+            } catch ( Exception $ex ) {
+                $this->logMessage( 'resumeCCBillSubscription | could not revert subscription to on-hold: ' . $ex->getMessage() );
+            } finally {
+                $this->suppress_status_handler = false;
+            }
+        }
+    }
+
+    /**
+     * Refund a CCBill transaction via DataLink.  Used when a rebill arrives for a
+     * subscription we believe we suspended.
+     *
+     * @return bool
+     */
+    public function refundCCBillTransaction ( $ccbillTransactionId ) {
+
+        if ( ! $this->hasDatalinkCredentials() ) {
+            $this->logMessage( 'refundCCBillTransaction | DataLink credentials are not configured.  Cannot refund ' . $ccbillTransactionId );
+            return false;
+        }
+
+        $url = $this->getCCBillDatalinkUrl( 'refundTransaction', $ccbillTransactionId );
+
+        $this->logMessage( 'refundCCBillTransaction | issuing request: ' . $this->getRedactedDatalinkUrl( $url ) );
+
+        $response = wp_remote_get( $url, array( 'timeout' => 30 ) );
+
+        if ( is_wp_error( $response ) ) {
+            $this->logMessage( 'refundCCBillTransaction | request failed: ' . $response->get_error_message() );
+            return false;
+        }
+
+        $body = wp_remote_retrieve_body( $response );
+        $this->logMessage( 'refundCCBillTransaction | response: ' . $body );
+
+        $resultValues = $this->parseCCBillDataLinkResult( $body );
+
+        return isset( $resultValues['results'] ) && $resultValues['results'] === '1';
     }
 
     /**
@@ -641,16 +1159,24 @@ function wc_gateway_ccbill_init(){
     }
     
     public function cart_contains_recurring_items() {
-      
-        // Return false if the WooSubscriptions plugin is not active        
-        if ( ! is_plugin_active( 'woocommerce-subscriptions/woocommerce-subscriptions.php' ) )
+
+        // Return false if the WooSubscriptions plugin is not active.
+        // Note: class_exists, not is_plugin_active - the latter is an admin-only
+        // function that is not defined on frontend requests (this method runs on
+        // the checkout page via payment_fields), and it also breaks if the plugin
+        // directory is renamed.
+        if ( ! class_exists( 'WC_Subscriptions_Cart' ) )
             return false;
-      
+
         return WC_Subscriptions_Cart::cart_contains_subscription();
     }
     
     public function get_order_subscription_initial_period_days( $orderId )
     {
+        // Without WooSubscriptions there are no subscriptions on any order
+        if ( ! function_exists( 'wcs_get_subscriptions_for_order' ) )
+            return 0;
+
         $subscriptions = wcs_get_subscriptions_for_order( $orderId );
         
         // If there is no subscription, return zero
@@ -665,13 +1191,17 @@ function wc_gateway_ccbill_init(){
     }
     
     public function get_days_from_present ( $date ) {
-      
+
         $currentDate = date_create( date("Y-m-d") );
         $targetDate = date_create( $date );
-        
+
         $diff = date_diff( $currentDate, $targetDate, true );
-        
-        return $diff->format("%d");
+
+        // ->days is the TOTAL day count of the interval.  format("%d") is only
+        // the leftover-days component after whole months are extracted, so it
+        // undercounts any span of a month or more (e.g. Jan 15 -> Feb 15 is
+        // "1 month 0 days": %d gives 0, ->days gives 31).
+        return $diff->days;
     }
     
     public function payment_scripts() {
@@ -1351,7 +1881,8 @@ function wc_gateway_ccbill_init(){
             if ( empty( $subscriptions ) )
             {
                 $this->logMessage('Error: Subscriptions were indicated but none were found in order ' . $order->id);
-                return;
+                wc_add_notice( __( 'Payment error: the subscription for this order could not be found.', 'woocommerce-payment-gateway-ccbill' ), 'error' );
+                return array( 'result' => 'failure' );
             }
             
             $subscription = array_values( $subscriptions )[0];
@@ -1416,10 +1947,14 @@ function wc_gateway_ccbill_init(){
         
         $this->logMessage('process_payment_forms_integration : after recurring items');
         
-        // Form price must meet minimum
-        if ( !($orderTotal > 0) ) { 
+        // A zero total is only valid as a free trial: there must be a recurring
+        // component for CCBill to bill after the trial.  CCBill's hosted form
+        // still collects card details for a 0.00 initial price.
+        // NOTE: process_payment() must always return an array - WooCommerce's
+        // Store API bridge fatals on a null return.
+        if ( !($orderTotal > 0) && !($recurringTotal > 0) ) {
             wc_add_notice( 'Minimum initial price not met.  Initial Price: ' . $orderTotal, 'error' );
-            return null;
+            return array( 'result' => 'failure' );
         }
           
         $wTotal = '' . number_format($orderTotal, 2, '.', '');
@@ -1536,14 +2071,55 @@ function wc_gateway_ccbill_init(){
                 
         if ( empty( $paymentToken ) ) {
             wc_add_notice( __( 'Payment error: no payment token provided.', 'woocommerce-payment-gateway-ccbill' ), 'error' );
-            return;
+            return array( 'result' => 'failure' );
         }
-        
+
         $orderTotal = $order->get_total();
-        
-        if ( !($orderTotal > 0) )
-          return null;
-          
+
+        // A zero total is only valid as a free trial.  Mirror the blocks handler:
+        // nothing is charged now; the widget's 3DS authorization subscription ID
+        // becomes the CCBill subscription, and the payment token is stored on the
+        // WC subscription for the first paid renewal.
+        if ( !($orderTotal > 0) ) {
+
+            $subscriptions = function_exists( 'wcs_get_subscriptions_for_order' )
+                ? wcs_get_subscriptions_for_order( $order_id )
+                : array();
+
+            $ccbillAuthSubscriptionId = $this->getPostValue( 'subscriptionid' );
+
+            if ( empty( $subscriptions ) || empty( $ccbillAuthSubscriptionId ) ) {
+                $this->logMessage( 'process_payment_advanced_integration | zero-total order ' . $order_id . ' has no subscription or no auth subscription ID.  Failing.' );
+                wc_add_notice( __( 'Minimum initial price not met.', 'woocommerce-payment-gateway-ccbill' ), 'error' );
+                return array( 'result' => 'failure' );
+            }
+
+            $this->logMessage( 'process_payment_advanced_integration | zero-total free trial.  Completing order ' . $order_id . ' with auth subscription ' . $ccbillAuthSubscriptionId );
+
+            foreach ( $subscriptions as $tSubscription ) {
+                $tSubscription->update_meta_data( '_ccbill_payment_token', $paymentToken );
+                $tSubscription->update_meta_data( '_ccbill_subscription_id', $ccbillAuthSubscriptionId );
+                $tSubscription->save();
+            }
+
+            $order->payment_complete( $ccbillAuthSubscriptionId );
+            $order->update_meta_data( '_ccbill_transaction_id', $ccbillAuthSubscriptionId );
+            $order->update_meta_data( '_ccbill_subscription_id', $ccbillAuthSubscriptionId );
+            $order->save();
+
+            if ( $this->markVirtualOrdersCompleteWhenPaid && $this->order_contains_only_virtual_products( $order_id ) )
+                $order->update_status( 'completed' );
+
+            if ( WC()->cart ) {
+                WC()->cart->empty_cart();
+            }
+
+            return array(
+                'result'   => 'success',
+                'redirect' => $this->get_return_url( $order ),
+            );
+        }
+
         $wooCurrency = $order->get_currency();
         $ccbillCurrencyCode = $this->get_ccbill_currency_code( $wooCurrency );
         
@@ -1584,19 +2160,25 @@ function wc_gateway_ccbill_init(){
         
         $this->logMessage( 'api_charge complete.  charge: ' . json_encode($charge) );
         
-        if ( is_wp_error( $charge ) || !$charge['subscriptionId']) {
-          
+        if ( is_wp_error( $charge ) || empty( $charge['subscriptionId'] ) ) {
+
             if ( is_wp_error( $charge ) ) {
-                $this->logMessage( 'payment declined.  charge is_wp_error' );
+                $this->logMessage( 'payment declined.  charge is_wp_error.  code: ' . $charge->get_error_code() );
+
+                // An ambiguous timeout means the charge MAY have gone through - warn
+                // the customer off an immediate retry instead of implying a decline.
+                if ( $charge->get_error_code() === 'ccbill_ambiguous_timeout' ) {
+                    wc_add_notice( __( 'We could not confirm whether your payment was processed. Please do not submit your payment again. Wait a few minutes, then refresh this page - if the problem persists, contact us before retrying.', 'woocommerce-payment-gateway-ccbill' ), 'error' );
+                }
             }
             else {
                 if ($charge['declineText'])
                   wc_add_notice( $charge['declineText'], 'error' );
                 else if ($charge['generalMessage'])
                   wc_add_notice( $charge['generalMessage'], 'error' );
-                $this->logMessage( 'payment declined.  is_wp_error: ' . is_wp_error( $charge ) . '; subscriptionId: ' . $charge['subscriptionId'] );
-            }          
-            
+                $this->logMessage( 'payment declined.  is_wp_error: ' . is_wp_error( $charge ) . '; subscriptionId: ' . ( isset( $charge['subscriptionId'] ) ? $charge['subscriptionId'] : '' ) );
+            }
+
             return;
         }
         
@@ -1750,8 +2332,191 @@ function wc_gateway_ccbill_init(){
      *
      * @return array|WP_Error on success, WP_Error on failure
      */
+    /**
+     * Look up the previous charge on a payment token.
+     * GET /transactions/payment-tokens/{token} returns clientAccnum, clientSubacc
+     * and subscriptionId when the token has been successfully charged.
+     *
+     * @return array|WP_Error ['subscriptionId' => string ('' when no charge found)] or WP_Error when indeterminate
+     */
+    public function api_lookup_payment_token( $paymentToken, $ccbillCurrencyCode, $authToken ) {
+
+        $url = $this->transaction_url . '/payment-tokens/' . $paymentToken . '?currencyCode=' . rawurlencode( $ccbillCurrencyCode );
+
+        $this->logMessage( 'api_lookup_payment_token | GET ' . $url );
+
+        $response = wp_remote_get( $url, [
+            'timeout' => 30,
+            'headers' => [
+                'Cache-Control' => 'no-cache',
+                'Authorization' => 'Bearer ' . $authToken,
+                'Accept'        => 'application/vnd.mcn.transaction-service.api.v.1+json',
+            ],
+        ] );
+
+        if ( is_wp_error( $response ) ) {
+            $this->logMessage( 'api_lookup_payment_token | request failed: ' . $response->get_error_message() );
+            return $response;
+        }
+
+        $code = wp_remote_retrieve_response_code( $response );
+        $body = wp_remote_retrieve_body( $response );
+
+        $this->logMessage( 'api_lookup_payment_token | HTTP ' . $code . '; body: ' . $body );
+
+        // 404 = no charge exists for this token: a definitive negative.
+        if ( $code == 404 ) {
+            return [ 'subscriptionIds' => [] ];
+        }
+
+        if ( $code != 200 ) {
+            return new WP_Error( 'ccbill_lookup_failed', 'Payment token lookup returned HTTP ' . $code );
+        }
+
+        $data = json_decode( $body, true );
+
+        if ( ! is_array( $data ) ) {
+            return new WP_Error( 'ccbill_lookup_failed', 'Payment token lookup returned an unparseable body' );
+        }
+
+        // In production the endpoint returns a JSON ARRAY of charge records:
+        //   [{"clientAccnum":947111,"clientSubacc":22,"subscriptionId":"..."}]
+        // CCBill's spec describes a bare object, so accept that shape too.
+        $records = isset( $data['subscriptionId'] ) ? array( $data ) : $data;
+
+        $subscriptionIds = array();
+
+        foreach ( $records as $record ) {
+            if ( is_array( $record ) && ! empty( $record['subscriptionId'] ) ) {
+                $subscriptionIds[] = (string) $record['subscriptionId'];
+            }
+        }
+
+        return [ 'subscriptionIds' => $subscriptionIds ];
+    }
+
+    /**
+     * Has this CCBill subscription/transaction ID already been recorded on any
+     * order?  Used to tell whether the ID returned by a payment-token lookup
+     * belongs to an earlier successful charge (renewal tokens are reused) or to
+     * the charge we are trying to reconcile.
+     */
+    public function ccbill_subscription_already_recorded( $ccbillSubscriptionId ) {
+
+        foreach ( array( '_transaction_id', '_ccbill_transaction_id', '_ccbill_subscription_id' ) as $metaKey ) {
+
+            $found = wc_get_orders( [
+                'limit'      => 1,
+                'type'       => 'shop_order',
+                'status'     => array_keys( wc_get_order_statuses() ),
+                'meta_key'   => $metaKey,
+                'meta_value' => $ccbillSubscriptionId,
+                'return'     => 'ids',
+            ] );
+
+            if ( ! empty( $found ) ) {
+                $this->logMessage( 'ccbill_subscription_already_recorded | ' . $ccbillSubscriptionId . ' already recorded on order ' . $found[0] . ' via ' . $metaKey );
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Build a charge-response array in the same shape api_charge() returns on a
+     * normal approval, for charges recovered via post-timeout reconciliation.
+     */
+    private function build_recovered_charge_response( $ccbillSubscriptionId ) {
+        return [
+            'subscriptionId'       => $ccbillSubscriptionId,
+            'transactionId'        => '',
+            'declineCode'          => '',
+            'declineText'          => '',
+            'denialId'             => '',
+            'approved'             => '1',
+            'paymentUniqueId'      => '',
+            'sessionId'            => '',
+            'newPaymentTokenId'    => '',
+            'recoveredFromTimeout' => '1',
+        ];
+    }
+
+    /**
+     * Decide the outcome of a charge whose response we never received.
+     *
+     * @return array|string|WP_Error recovered charge-response array,
+     *                               the string 'not_charged' when CCBill has no
+     *                               charge on the token, or WP_Error when we
+     *                               still cannot tell.
+     */
+    private function reconcile_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt ) {
+
+        if ( function_exists( 'set_time_limit' ) ) {
+            @set_time_limit( 180 );
+        }
+
+        // CCBill has been observed to take up to ~25 seconds to complete a charge
+        // server-side.  A charge we abandoned may still be in flight, so "no charge
+        // found" is only trustworthy once enough time has passed since the charge
+        // request STARTED - not since we gave up on it.  Probe on a backoff until
+        // the token shows a charge, the lookup fails, or ~40 seconds have elapsed
+        // from the start of the charge request.
+        foreach ( array( 3, 5, 8, 10, 10 ) as $waitSeconds ) {
+
+            sleep( $waitSeconds );
+
+            $lookup = $this->api_lookup_payment_token( $paymentToken, $ccbillCurrencyCode, $authToken );
+
+            if ( is_wp_error( $lookup ) ) {
+                return new WP_Error(
+                    'ccbill_ambiguous_timeout',
+                    __( 'The payment request timed out and the charge could not be verified. The payment may or may not have been processed.', 'woocommerce-payment-gateway-ccbill' )
+                );
+            }
+
+            // Renewal tokens are reused, so the lookup can surface OLD charges.
+            // Only an unrecorded ID belongs to the attempt we are reconciling;
+            // already-recorded ones mean our charge has not landed (yet) and we
+            // keep probing, same as an empty result.  (Checkout tokens are
+            // single-use and always pass the recorded check.)  Iterate newest-first
+            // on the assumption the records are chronological.
+            $foundSubscriptionId = '';
+            foreach ( array_reverse( $lookup['subscriptionIds'] ) as $candidateId ) {
+                if ( ! $this->ccbill_subscription_already_recorded( $candidateId ) ) {
+                    $foundSubscriptionId = $candidateId;
+                    break;
+                }
+            }
+
+            if ( ! empty( $foundSubscriptionId ) ) {
+
+                $this->logMessage( 'reconcile_ambiguous_charge | RECOVERED: timed-out charge completed at CCBill as subscription ' . $foundSubscriptionId );
+
+                if ( $order ) {
+                    $order->add_order_note( sprintf(
+                        /* translators: %s: CCBill subscription ID */
+                        __( 'The charge request to CCBill timed out, but CCBill confirmed the charge succeeded (subscription %s). The order has been completed without charging again.', 'woocommerce-payment-gateway-ccbill' ),
+                        $foundSubscriptionId
+                    ) );
+                }
+
+                return $this->build_recovered_charge_response( $foundSubscriptionId );
+            }
+
+            // Nothing (new) on the token yet.  Only conclude "not charged" once the
+            // charge has had ample time to complete measured from request start.
+            if ( ( time() - $chargeStartedAt ) >= 40 ) {
+                break;
+            }
+        }
+
+        $this->logMessage( 'reconcile_ambiguous_charge | CCBill reports no charge on this token ' . ( time() - $chargeStartedAt ) . 's after the charge request began; treating as not charged.' );
+        return 'not_charged';
+    }
+
     public function api_charge( $amount, $periodInDays, $isRecurringCharge, $ccbillCurrencyCode, $paymentToken, $order, $subscription ) {
-      
+
         // Get OAuth access token
         $authToken = $this->get_oauth_token_backend();
         
@@ -1764,6 +2529,49 @@ function wc_gateway_ccbill_init(){
             ];
         }
         
+        // PRE-CHARGE RECONCILIATION: if an earlier attempt to charge this order
+        // ended ambiguously (timeout with the verification also failing), resolve
+        // that attempt before charging anything, or we may double-charge.
+        $ambiguousToken = $order ? $order->get_meta( '_ccbill_ambiguous_token' ) : '';
+
+        if ( ! empty( $ambiguousToken ) ) {
+
+            $this->logMessage( 'api_charge | order ' . $order->get_id() . ' has an unresolved ambiguous charge on token ' . $ambiguousToken . '.  Verifying before charging.' );
+
+            // Reuse the reconciliation probe loop, anchored to the ORIGINAL
+            // attempt's start time: a customer retrying seconds after an ambiguous
+            // failure must wait out the window in which that charge could still
+            // land.  For a later retry the loop concludes after a single probe.
+            $ambiguousStartedAt = (int) $order->get_meta( '_ccbill_ambiguous_time' );
+            if ( $ambiguousStartedAt <= 0 ) {
+                $ambiguousStartedAt = time() - HOUR_IN_SECONDS; // unknown - treat as long past
+            }
+
+            $reconciled = $this->reconcile_ambiguous_charge( $ambiguousToken, $ccbillCurrencyCode, $authToken, $order, $ambiguousStartedAt );
+
+            if ( is_wp_error( $reconciled ) ) {
+                // Still cannot tell - refuse to charge rather than risk doubling.
+                $this->logMessage( 'api_charge | ambiguous-token verification failed again.  Refusing to charge.' );
+                return new WP_Error(
+                    'ccbill_ambiguous_timeout',
+                    __( 'A previous payment attempt could not be verified with CCBill. To avoid a duplicate charge, no new charge was made. Please try again shortly.', 'woocommerce-payment-gateway-ccbill' )
+                );
+            }
+
+            // Resolved one way or the other - clear the markers.
+            $order->delete_meta_data( '_ccbill_ambiguous_token' );
+            $order->delete_meta_data( '_ccbill_ambiguous_time' );
+            $order->save();
+
+            if ( is_array( $reconciled ) ) {
+                // Recovered; reconcile_ambiguous_charge already added the order note.
+                $this->logMessage( 'api_charge | RECOVERED: earlier ambiguous charge completed at CCBill as subscription ' . $reconciled['subscriptionId'] . '.  Skipping new charge.' );
+                return $reconciled;
+            }
+
+            $this->logMessage( 'api_charge | earlier ambiguous attempt did not result in a charge.  Proceeding with a new charge.' );
+        }
+
         // Use the recurring account for rebills and the non-recurring account for initial charges
         $clientSubacc = $isRecurringCharge ? $this->sub_account_charge_recurring : $this->sub_account_charge_nonrecurring;
           
@@ -1827,12 +2635,52 @@ function wc_gateway_ccbill_init(){
         
         $this->logMessage( 'CCBill Post Data: ' . json_encode($postData) );
 
+        $chargeStartedAt = time();
+
         $response = wp_remote_post( $url, $postData );
         
         $this->logMessage( 'CCBill Response Data: ' . json_encode($response) );
         
         if ( is_wp_error( $response ) ) {
+
             $this->logMessage( 'Error occurred while retrieving payment token post response: ' . json_encode($response) );
+
+            $errorMessage = $response->get_error_message();
+
+            // A timeout is ambiguous: the charge may have completed at CCBill even
+            // though the response never reached us.  Reconcile via the payment-token
+            // lookup before declaring failure.  Connection/DNS errors are
+            // unambiguous - the request never got there.
+            if ( stripos( $errorMessage, 'timed out' ) !== false || stripos( $errorMessage, 'timeout' ) !== false ) {
+
+                $reconciled = $this->reconcile_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt );
+
+                if ( is_array( $reconciled ) ) {
+                    // The charge completed at CCBill - treat as an approval.
+                    return $reconciled;
+                }
+
+                if ( is_wp_error( $reconciled ) ) {
+                    // Still cannot tell.  Mark the order so the next charge attempt
+                    // resolves this token before charging anything new.
+                    if ( $order ) {
+                        $order->update_meta_data( '_ccbill_ambiguous_token', $paymentToken );
+                        $order->update_meta_data( '_ccbill_ambiguous_time', $chargeStartedAt );
+                        $order->save();
+                        $order->add_order_note( sprintf(
+                            /* translators: %s: network error message */
+                            __( 'The charge request to CCBill timed out and the outcome could not be verified (%s). No further charge will be attempted until this is resolved; the next payment attempt will verify this charge first.', 'woocommerce-payment-gateway-ccbill' ),
+                            $errorMessage
+                        ) );
+                    }
+                    return $reconciled;
+                }
+
+                // 'not_charged' - CCBill confirmed no charge exists; fall through to
+                // the normal failure return, which is now safe.
+                $this->logMessage( 'api_charge | timeout confirmed as not-charged; safe to fail normally.' );
+            }
+
             return $response;
         }
         
@@ -2122,9 +2970,149 @@ function wc_gateway_ccbill_init(){
     }
 
     // Verify CCBill variables
+    /**
+     * Try to complete a reactivation whose chargeByPreviousTransactionId request
+     * timed out, using the NewSaleSuccess IPN CCBill sends for the subscription
+     * the charge created.
+     *
+     * A resume-created subscription has no WooCommerce order, so its IPN matches
+     * nothing in the normal approval flow.  Before that flow rejects it, look for
+     * subscriptions flagged _ccbill_resume_ambiguous and match on billing email +
+     * amount + attempt-time window.  Matching is heuristic, so it requires a
+     * UNIQUE candidate and logs loudly when it fires.
+     *
+     * @return bool true when the IPN was consumed by this recovery path
+     */
+    function maybe_complete_ambiguous_resume() {
+
+        // An IPN carrying a WooCommerce order reference originated from a normal
+        // checkout - it can never be the echo of a resume charge, because resume
+        // charges are made server-to-server with no WC order attached.  Without
+        // this check, a real checkout by a customer with the same email and
+        // amount as a pending reactivation would be mis-attributed to it and the
+        // checkout's own order would never be marked paid.
+        if ( isset( $_REQUEST['wc_orderid'] ) || isset( $_REQUEST['X-wc_orderid'] ) ) {
+            return false;
+        }
+
+        $ipnSubscriptionId = $this->getPostValue( 'subscriptionId' );
+        if ( empty( $ipnSubscriptionId ) )
+            $ipnSubscriptionId = $this->getPostValue( 'subscription_id' );
+
+        $ipnEmail = strtolower( trim( (string) $this->getPostValue( 'email' ) ) );
+
+        if ( empty( $ipnSubscriptionId ) || empty( $ipnEmail ) ) {
+            return false;
+        }
+
+        // Amount can arrive under different names depending on the post flavor.
+        $ipnAmounts = array();
+        foreach ( array( 'billedInitialPrice', 'initialPrice', 'accountingInitialPrice', 'subscriptionInitialPrice' ) as $amountField ) {
+            $value = $this->getPostValue( $amountField );
+            if ( $value !== '' && $value !== null && is_numeric( $value ) ) {
+                $ipnAmounts[] = (float) $value;
+            }
+        }
+
+        if ( ! function_exists( 'wcs_get_subscriptions' ) ) {
+            return false;
+        }
+
+        $candidates = wcs_get_subscriptions( array(
+            'subscriptions_per_page' => 10,
+            'subscription_status'    => 'on-hold',
+            'meta_query'             => array( array(
+                'key'     => '_ccbill_resume_ambiguous',
+                'compare' => 'EXISTS',
+            ) ),
+            'return'                 => 'objects',
+        ) );
+
+        if ( empty( $candidates ) ) {
+            return false;
+        }
+
+        $matches = array();
+
+        foreach ( $candidates as $candidate ) {
+
+            if ( strtolower( trim( (string) $candidate->get_billing_email() ) ) !== $ipnEmail ) {
+                continue;
+            }
+
+            $candidateTotal = (float) $candidate->get_total();
+            $amountMatches  = false;
+            foreach ( $ipnAmounts as $ipnAmount ) {
+                if ( abs( $ipnAmount - $candidateTotal ) < 0.005 ) {
+                    $amountMatches = true;
+                    break;
+                }
+            }
+            if ( ! $amountMatches ) {
+                continue;
+            }
+
+            // The IPN must arrive after the ambiguous attempt (15 min clock-skew
+            // allowance) and within 24 hours of it.
+            $attemptTime = strtotime( (string) $candidate->get_meta( '_ccbill_resume_ambiguous' ) );
+            if ( $attemptTime !== false ) {
+                $now = time();
+                if ( $now < $attemptTime - 15 * MINUTE_IN_SECONDS || $now > $attemptTime + DAY_IN_SECONDS ) {
+                    continue;
+                }
+            }
+
+            $matches[] = $candidate;
+        }
+
+        if ( count( $matches ) !== 1 ) {
+            if ( count( $matches ) > 1 ) {
+                $this->logMessage( 'maybe_complete_ambiguous_resume | ' . count( $matches ) . ' ambiguous-resume subscriptions match this IPN (email ' . $ipnEmail . ').  Refusing to guess; manual reconciliation required.' );
+            }
+            return false;
+        }
+
+        $subscription           = $matches[0];
+        $previousSubscriptionId = $subscription->get_meta( '_ccbill_prev_subscription_id' );
+
+        $this->logMessage( 'maybe_complete_ambiguous_resume | RECOVERY: IPN for CCBill subscription ' . $ipnSubscriptionId . ' matched ambiguous-resume subscription ' . $subscription->get_id() . ' (email + amount + window).  Completing the reactivation.' );
+
+        $subscription->update_meta_data( '_ccbill_subscription_id', $ipnSubscriptionId );
+        $subscription->delete_meta_data( '_ccbill_prev_subscription_id' );
+        $subscription->delete_meta_data( '_ccbill_resume_error' );
+        $subscription->delete_meta_data( '_ccbill_resume_ambiguous' );
+        $subscription->save();
+
+        $subscription->add_order_note( sprintf(
+            /* translators: 1: new CCBill subscription ID, 2: previous CCBill subscription ID */
+            __( 'Reactivation recovered via CCBill new-sale notification: the timed-out reactivation attempt did succeed. New CCBill subscription %1$s (previously %2$s). The customer was charged once.', 'woocommerce-payment-gateway-ccbill' ),
+            $ipnSubscriptionId,
+            $previousSubscriptionId
+        ) );
+
+        $this->suppress_status_handler = true;
+        try {
+            $subscription->update_status( 'active', __( 'Reactivated after CCBill confirmed the charge.', 'woocommerce-payment-gateway-ccbill' ) );
+        } catch ( Exception $ex ) {
+            $this->logMessage( 'maybe_complete_ambiguous_resume | could not set subscription active: ' . $ex->getMessage() );
+        } finally {
+            $this->suppress_status_handler = false;
+        }
+
+        status_header( 200 );
+        echo 'OK (ambiguous reactivation completed)';
+        return true;
+    }
+
     function process_ccbill_approval_post() {
 
       $this->logMessage( 'ccbill | process_ccbill_approval_post hit' );
+
+      // A NewSaleSuccess for a subscription created by a timed-out reactivation has
+      // no wc_orderid and would be rejected below - check for that case first.
+      if ( $this->maybe_complete_ambiguous_resume() ) {
+          return;
+      }
 
       $orderNumber = -1;
       $tCurrencyCode = -1;
@@ -2141,11 +3129,13 @@ function wc_gateway_ccbill_init(){
       // $this->logMessage( 'ccbill check response prefix | ' . $prefix);
 
       // Invoice/order number returned as wc_orderid
-      if(isset($_POST[$prefix . 'wc_orderid']))
+      if(isset($_POST[$prefix . 'wc_orderid'])) {
         $orderNumber = $this->getPostValue($prefix . 'wc_orderid');
-      else
+      }
+      else {
+        $this->logMessage( 'ccbill | process_ccbill_approval_post | REJECTED: post contains no wc_orderid; cannot associate it with an order.' );
         wp_die('Order not found', 'Order Not Found', array( 'response' => 200 ) );
-
+      }
 
       // $this->logMessage( 'ccbill check response order no | ' . $orderNumber);
 
@@ -2155,6 +3145,7 @@ function wc_gateway_ccbill_init(){
       // FlexForms return subscriptionId
       $txId = '';
       $success = false;
+      $rejectionReason = '';
       
       if ( isset($_POST['subscription_id']) )
         $this->logMessage( 'ccbill | process_ccbill_approval_post subscription_id is set: ' . $this->getPostValue('subscription_id') );
@@ -2230,7 +3221,7 @@ function wc_gateway_ccbill_init(){
         if ($recurringTotal)
           $wRecurringTotal = '' . number_format($recurringTotal, 2, '.', '');
           
-        $this->logMessage( 'ccbill | process_ccbill_approval_post computing hash: $wCartTotal = ' .  $wCartTotal . '; $tPeriod = ' . $tPeriod . '; $wRecurringTotal = ' . $recurringPeriodInDays . '; $numRebills = ' . $numRebills . '; $tCurrencyCode = ' . $tCurrencyCode . '; salt = ' . $this->salt);
+        $this->logMessage( 'ccbill | process_ccbill_approval_post computing hash: $wCartTotal = ' .  $wCartTotal . '; $tPeriod = ' . $tPeriod . '; $wRecurringTotal = ' . $wRecurringTotal . '; $recurringPeriodInDays = ' . $recurringPeriodInDays . '; $numRebills = ' . $numRebills . '; $tCurrencyCode = ' . $tCurrencyCode . '; salt = [REDACTED, length ' . strlen( (string) $this->salt ) . ']');
 
         $myHash = $this->get_digest($wCartTotal, $tPeriod, $wRecurringTotal, $recurringPeriodInDays, $numRebills, $tCurrencyCode, $this->salt);
         
@@ -2241,8 +3232,10 @@ function wc_gateway_ccbill_init(){
         // Otherwise, compare ingredients
         if(strlen($formDigest) > 0) {
 
-          if ($formDigest != $myHash)
+          if ($formDigest != $myHash) {
             $success = false;
+            $rejectionReason = __( 'security digest mismatch - the hash computed from this store\'s settings does not match the one CCBill sent. The most common cause is the Salt in the CCBill plugin settings not matching the salt configured on the CCBill account.', 'woocommerce-payment-gateway-ccbill' );
+          }
 
         }
         else {
@@ -2250,6 +3243,12 @@ function wc_gateway_ccbill_init(){
           if($wCartTotal != $tCartTotal) {
 
              $success = false;
+             $rejectionReason = sprintf(
+                 /* translators: 1: amount posted by CCBill, 2: normalized amount expected */
+                 __( 'amount mismatch - the posted amount "%1$s" does not match the expected amount "%2$s" (and no security digest was included to verify against instead).', 'woocommerce-payment-gateway-ccbill' ),
+                 $tCartTotal,
+                 $wCartTotal
+             );
 
           }// end if
 
@@ -2287,6 +3286,7 @@ function wc_gateway_ccbill_init(){
         
         $order->update_meta_data( '_ccbill_transaction_id', $txId );
         $order->update_meta_data( '_ccbill_subscription_id', $txId );
+        $order->delete_meta_data( '_ccbill_ipn_rejected' );
         $order->save();
         
         // Add the subscription ID to the subscription as well
@@ -2318,6 +3318,35 @@ function wc_gateway_ccbill_init(){
         wp_die('Success', 'Success', array( 'response' => 200 ) );
       }
       else{
+
+        if ( empty( $rejectionReason ) ) {
+            $rejectionReason = empty( $txId )
+                ? __( 'the notification did not include a transaction or subscription ID (this can be a declined transaction or a malformed post).', 'woocommerce-payment-gateway-ccbill' )
+                : __( 'the notification failed validation.', 'woocommerce-payment-gateway-ccbill' );
+        }
+
+        $this->logMessage( 'ccbill | process_ccbill_approval_post | REJECTED for order ' . $orderNumber . ': ' . $rejectionReason );
+
+        // A rejected payment notification is otherwise invisible: the order just
+        // sits in "Pending payment" with no explanation.  Leave the diagnosis on
+        // the order itself.  CCBill retries failed posts, so record each distinct
+        // reason only once rather than once per retry.
+        if ( $orderNumber > 0 ) {
+
+            $rejectedOrder = wc_get_order( $orderNumber );
+
+            if ( $rejectedOrder && $rejectedOrder->get_meta( '_ccbill_ipn_rejected' ) !== $rejectionReason ) {
+
+                $rejectedOrder->add_order_note( sprintf(
+                    /* translators: %s: reason the payment notification was rejected */
+                    __( 'CCBill payment notification received but REJECTED: %s The order has NOT been marked as paid. If CCBill shows a successful charge for this order, correct the cause and ask CCBill support to resend the notification, or mark the order as paid manually.', 'woocommerce-payment-gateway-ccbill' ),
+                    $rejectionReason
+                ) );
+                $rejectedOrder->update_meta_data( '_ccbill_ipn_rejected', $rejectionReason );
+                $rejectedOrder->save();
+            }
+        }
+
         wp_die('Failure', 'Failure', array( 'response' => 200 ) );
       }// end if/else
 
@@ -2386,8 +3415,17 @@ function wc_gateway_ccbill_init(){
           return;
       }
       
+      // A rebill can only relate to a WooSubscriptions subscription.  Without the
+      // plugin there is nothing to update - acknowledge so CCBill does not retry.
+      if ( ! function_exists( 'wcs_get_subscriptions' ) ) {
+          $this->logMessage( 'ccbill | process_ccbill_rebill_post | WooCommerce Subscriptions is not active; cannot process a rebill post.  Exiting.' );
+          status_header( 200 );
+          echo 'subscriptions not supported on this store';
+          return;
+      }
+
       $this->logMessage( 'ccbill | process_ccbill_rebill_post | Attempting to locate a subscription by direct meta data for ' . $ccbillSubscriptionId );
-      
+
       $subscriptions = wcs_get_subscriptions([
           'subscriptions_per_page' => 1,
           'subscription_status'    => 'any',
@@ -2435,13 +3473,35 @@ function wc_gateway_ccbill_init(){
       }
       
       $subscription = $subscriptions ? reset( $subscriptions ) : null;
-        
+
       if ( ! $subscription instanceof WC_Subscription ) {
           status_header( 404 );
           echo 'subscription not found';
           return;
       }
-      
+
+      // A rebill should never arrive for a subscription we suspended, because suspending
+      // cancels it at CCBill.  If one does, CCBill has taken money we did not intend to
+      // collect -- refund it and leave the subscription suspended rather than reactivating.
+      if ( $subscription->get_meta( '_ccbill_prev_subscription_id' ) ) {
+
+          $this->logMessage( 'ccbill | process_ccbill_rebill_post | Rebill received for suspended subscription ' . $subscription->get_id() . ' (status ' . $subscription->get_status() . ', CCBill subscription ' . $ccbillSubscriptionId . ').  Attempting refund of transaction ' . $ccbillTransactionId . '.' );
+
+          $refunded = $this->refundCCBillTransaction( $ccbillTransactionId );
+
+          $subscription->add_order_note( sprintf(
+              /* translators: 1: CCBill transaction ID, 2: refund outcome */
+              __( 'CCBill billed this suspended subscription (transaction %1$s). Automatic refund %2$s. The subscription remains On hold.', 'woocommerce-payment-gateway-ccbill' ),
+              $ccbillTransactionId,
+              $refunded ? __( 'succeeded', 'woocommerce-payment-gateway-ccbill' ) : __( 'FAILED - refund this transaction manually in the CCBill admin', 'woocommerce-payment-gateway-ccbill' )
+          ) );
+          $subscription->save();
+
+          status_header( 200 );
+          echo $refunded ? 'rebill for suspended subscription refunded' : 'rebill for suspended subscription; refund failed';
+          return;
+      }
+
       // Verify subscription exists and is active
       $remoteSubscriptionIsActive = $this->ccbillSubscriptionIsActive($subscription);
       
@@ -2543,8 +3603,10 @@ function wc_gateway_ccbill_init(){
       if ( ! empty( $nextRenewalDate ) ) {
           $this->logMessage( 'ccbill | process_ccbill_rebill_post | Syncing the next billing date...' );
           
-          // Get the time of the last transaction, since it will be used for the next
-          $timestampTime = explode(' ', $ccbillTransactionTimestamp)[1];
+          // Get the time of the last transaction, since it will be used for the next.
+          // The timestamp is not part of the $success gate, so it may be absent.
+          $timestampParts = explode( ' ', (string) $ccbillTransactionTimestamp );
+          $timestampTime  = isset( $timestampParts[1] ) ? $timestampParts[1] : '00:00:00';
           
           // Add the time to the next renewal date
           $nextDateTimesString = $nextRenewalDate . ' ' . $timestampTime;
@@ -2608,6 +3670,15 @@ function wc_gateway_ccbill_init(){
         wp_die('Failure', 'Failure', array( 'response' => 200 ) );
       }
       
+      // A cancellation can only relate to a WooSubscriptions subscription.  Without
+      // the plugin there is nothing to update - acknowledge so CCBill does not retry.
+      if ( ! function_exists( 'wcs_get_subscriptions' ) ) {
+          $this->logMessage( 'ccbill | process_ccbill_cancellation_post | WooCommerce Subscriptions is not active; cannot process a cancellation post.  Exiting.' );
+          status_header( 200 );
+          echo 'subscriptions not supported on this store';
+          return;
+      }
+
       // Get any existing orders with the same transaction ID, indicating the renewal has already been processed
       $subscriptions = wcs_get_subscriptions([
           'subscriptions_per_page' => 1,
@@ -2629,14 +3700,24 @@ function wc_gateway_ccbill_init(){
       $this->logMessage( 'ccbill | process_ccbill_cancellation_post | JSON subscriptions: ' . json_encode( $subscriptions ) . ' subscriptions.' );
       
       $subscription = $subscriptions ? reset( $subscriptions ) : null;
-          
+
       if ( ! $subscription instanceof WC_Subscription ) {
           $this->logMessage( 'ccbill | process_ccbill_cancellation_post | subscription not found.  Exiting.' );
             status_header( 404 );
             echo 'subscription not found';
             return;
        }
-       
+
+       // When we suspend a subscription we cancel it at CCBill, so CCBill echoes a
+       // cancellation IPN back to us.  That is our own doing -- acknowledge it without
+       // moving the subscription out of On hold.
+       if ( $subscription->get_meta( '_ccbill_prev_subscription_id' ) ) {
+           $this->logMessage( 'ccbill | process_ccbill_cancellation_post | cancellation is the result of a suspend initiated here for subscription ' . $subscription->get_id() . '.  Leaving status unchanged.' );
+           status_header( 200 );
+           echo 'OK (suspend acknowledged)';
+           return;
+       }
+
        // Set Sync property so other processes know we're updating the subscription
        $this->logMessage( 'ccbill | process_ccbill_cancellation_post | setting sync flag in subscription meta data');
        $subscription->update_meta_data( '_ccbill_syncing', 1 );
@@ -2802,6 +3883,53 @@ function wc_gateway_ccbill_init(){
   }
 
   add_filter( 'woocommerce_payment_gateways', 'add_ccbill_gateway_class' );
+
+  /**
+   * Warn the shop manager about subscriptions that could not be reactivated at CCBill.
+   * These sit in On hold with CCBill not billing them, so they need attention.
+   */
+  function wc_gateway_ccbill_resume_failure_notice() {
+
+    if ( ! function_exists( 'wcs_get_subscriptions' ) || ! current_user_can( 'manage_woocommerce' ) ) {
+      return;
+    }
+
+    // Only run the query on the screens where a shop manager would act on it.
+    $screen   = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
+    $screenId = $screen ? $screen->id : '';
+
+    if ( ! in_array( $screenId, array( 'edit-shop_subscription', 'shop_subscription', 'woocommerce_page_wc-orders--shop_subscription' ), true ) ) {
+      return;
+    }
+
+    $stuck = wcs_get_subscriptions( array(
+      'subscriptions_per_page' => 20,
+      'subscription_status'    => 'on-hold',
+      'meta_query'             => array( array(
+        'key'     => '_ccbill_resume_error',
+        'compare' => 'EXISTS',
+      ) ),
+      'return'                 => 'objects',
+    ) );
+
+    if ( empty( $stuck ) ) {
+      return;
+    }
+
+    $links = array();
+    foreach ( $stuck as $subscription ) {
+      $links[] = '<a href="' . esc_url( $subscription->get_edit_order_url() ) . '">#' . esc_html( $subscription->get_id() ) . '</a>';
+    }
+
+    echo '<div class="notice notice-error"><p><strong>'
+       . esc_html__( 'CCBill: subscriptions could not be reactivated', 'woocommerce-payment-gateway-ccbill' )
+       . '</strong><br />'
+       . esc_html__( 'These subscriptions are On hold and CCBill is not billing them. Review the subscription notes for the reason, then reactivate them again or ask the customer for an updated payment method:', 'woocommerce-payment-gateway-ccbill' )
+       . ' ' . implode( ', ', $links )
+       . '</p></div>';
+  }
+
+  add_action( 'admin_notices', 'wc_gateway_ccbill_resume_failure_notice' );
 
 }// end init function
 
