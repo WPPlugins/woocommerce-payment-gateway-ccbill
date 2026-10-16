@@ -2,8 +2,8 @@
 Contributors: CCBill
 Tags: CCBill, payment, gateway, for WooCommerce
 Requires at least: 6.5.0
-Tested up to: 7.1.2
-Stable tag: 3.0.6
+Tested up to: 7.1.3
+Stable tag: 3.1.0
 License: GPLv2 or later
 License URI: https://ccbill.com/doc/ccbill-woocommerce-module
 
@@ -164,3 +164,9 @@ Subscription support using either integration method will require some account c
 * CCBill-side cancellation failures are now verified via DataLink (when active) before being reported, avoiding false failures when the cancellation actually succeeded.
 * Fixed subscription billing periods being wrong for terms of one month or longer (e.g. annual terms sent as 0 days) due to incorrect php date-interval math.
 * Fixed a fatal error ("critical error on this website") when checking out with a $0 cart, and on several other payment-failure paths.
+
+= 3.1.0 =
+* Resolved an issue where subscriptions may not renew correctly in advanced mode
+* Added IPN Security Token option for improved security with FlexForms
+* Improved redirect handling after purchase for FlexForms
+* Updates for security and reliability

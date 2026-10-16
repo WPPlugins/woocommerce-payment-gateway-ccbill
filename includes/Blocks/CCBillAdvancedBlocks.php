@@ -202,10 +202,10 @@ final class WC_Gateway_CCBill_Blocks extends AbstractPaymentMethodType {
             
             $this->gateway->logMessage( 'process_store_api_payment | api_charge complete.  charge: ' . json_encode($charge) );
             
-            if ( is_wp_error( $charge ) || !$charge['subscriptionId']) {
-                
+            if ( is_wp_error( $charge ) || empty( $charge['subscriptionId'] ) ) {
+
                 if ( is_wp_error( $charge ) ) {
-                    $this->gateway->logMessage( 'process_store_api_payment | payment declined.  charge is_wp_error.  code: ' . $charge->get_error_code() );
+                    $this->gateway->logMessage( 'process_store_api_payment | payment declined.  charge is_wp_error.  code: ' . $charge->get_error_code() . '; message: ' . $charge->get_error_message() );
 
                     // An ambiguous timeout means the charge MAY have gone through.
                     // Telling the customer "declined" invites an immediate retry,
@@ -214,15 +214,17 @@ final class WC_Gateway_CCBill_Blocks extends AbstractPaymentMethodType {
                         wc_add_notice( __( 'We could not confirm whether your payment was processed. Please do not submit your payment again. Wait a few minutes, then refresh this page - if the problem persists, contact us before retrying.', 'woocommerce-payment-gateway-ccbill' ), 'error' );
                     }
                     else {
-                        wc_add_notice( 'Payment declined', 'error' );
+                        wc_add_notice( $this->gateway->get_charge_error_notice( $charge ), 'error' );
                     }
                 }
                 else {
-                    if ($charge['declineText'])
+                    if ( ! empty( $charge['declineText'] ) )
                     wc_add_notice( $charge['declineText'], 'error' );
-                    else if ($charge['generalMessage'])
+                    else if ( ! empty( $charge['generalMessage'] ) )
                     wc_add_notice( $charge['generalMessage'], 'error' );
-                    $this->gateway->logMessage( 'process_store_api_payment | payment declined.  is_wp_error: ' . is_wp_error( $charge ) . '; subscriptionId: ' . $charge['subscriptionId'] );
+                    else
+                    wc_add_notice( __( 'Payment declined', 'woocommerce-payment-gateway-ccbill' ), 'error' );
+                    $this->gateway->logMessage( 'process_store_api_payment | payment declined.  is_wp_error: ' . is_wp_error( $charge ) . '; subscriptionId: ' . ( isset( $charge['subscriptionId'] ) ? $charge['subscriptionId'] : '' ) );
                 }
                 return;
             }

@@ -4,7 +4,7 @@
  * Plugin Name: CCBill Payment Gateway for WooCommerce
  * Plugin URI: https://ccbill.com/doc/ccbill-woocommerce-module
  * Description: Accept CCBill payments on your WooCommerce website.
- * Version: 3.0.6
+ * Version: 3.1.0
  * Author: CCBill
  * Author URI: http://www.ccbill.com/
  * License: GPLv2 or later
@@ -82,6 +82,9 @@ function wc_gateway_ccbill_init(){
     var $paymentaction;
     // var $test_mode;
 
+    var $enforce_ipn_token;
+    var $force_ipv4;
+
     // Set while the gateway itself is driving a subscription status change, so the
     // woocommerce_subscription_status_updated handler does not act on its own writes.
     private $suppress_status_handler = false;
@@ -90,6 +93,9 @@ function wc_gateway_ccbill_init(){
     // Blocks integration).  Guard so the subscription-status hook is only registered by
     // the first instance; otherwise every status change is handled twice.
     private static $status_hook_registered = false;
+
+    // Same double-construction guard for the opt-in force-IPv4 cURL hook.
+    private static $ipv4_hook_registered = false;
     
     /**
      * Constructor for the gateway.
@@ -210,6 +216,8 @@ function wc_gateway_ccbill_init(){
       $this->salt               = $this->get_option( 'salt' );
       $this->debug              = $this->get_option( 'debug' );
       $this->markVirtualOrdersCompleteWhenPaid = $this->get_option( 'markVirtualOrdersCompleteWhenPaid' );
+      $this->enforce_ipn_token   = $this->get_option( 'enforce_ipn_token' ) === 'yes';
+      $this->force_ipv4          = $this->get_option( 'force_ipv4' ) === 'yes';
 
       if($this->is_flexform){
         $this->liveurl = $this->baseurl_flex . $this->form_name;
@@ -231,6 +239,13 @@ function wc_gateway_ccbill_init(){
       // Payment listener/API webhook
       // woocommerce_api_wc_gateway_ccbill
        add_action( 'woocommerce_api_' . $this->id, array( $this, 'check_ccbill_response' ) );
+
+      // Opt-in experiment for the intermittent hung connections to api.ccbill.com
+      // (cURL 28, 0 bytes received): resolve CCBill hosts over IPv4 only.
+      if ( $this->force_ipv4 && ! self::$ipv4_hook_registered ) {
+          self::$ipv4_hook_registered = true;
+          add_action( 'http_api_curl', array( $this, 'force_ipv4_for_ccbill' ), 10, 3 );
+      }
 
 
       if ( version_compare( WOOCOMMERCE_VERSION, '2.0.0', '>=' ) ) {
@@ -372,6 +387,54 @@ function wc_gateway_ccbill_init(){
     public function hasDatalinkCredentials () {
         return ! empty( trim( (string) $this->datalink_username ) )
             && ! empty( trim( (string) $this->datalink_password ) );
+    }
+
+    /**
+     * Per-install shared secret for IPN URLs.  Generated once, stored in its own
+     * option so it survives settings saves and plugin updates.
+     */
+    public function get_ipn_token () {
+
+        $token = get_option( 'wc_gateway_ccbill_ipn_token' );
+
+        if ( empty( $token ) ) {
+            $token = bin2hex( random_bytes( 16 ) );
+            update_option( 'wc_gateway_ccbill_ipn_token', $token, false );
+        }
+
+        return $token;
+    }
+
+    /**
+     * The IPN URL to configure at CCBill, carrying the shared-secret token.
+     * One URL works for all webhook events - routing uses the eventType field
+     * in the payload.
+     */
+    public function get_tokenized_ipn_url () {
+        return add_query_arg( 'wc_ipn_token', $this->get_ipn_token(), WC()->api_request_url( 'WC_Gateway_CCBill' ) );
+    }
+
+    /**
+     * Record an IPN rejection on an order or subscription.  CCBill retries failed
+     * posts, so each distinct reason is noted once, not once per retry.
+     */
+    private function record_ipn_rejection ( $wcObject, $reason ) {
+
+        if ( ! $wcObject ) {
+            return;
+        }
+
+        if ( $wcObject->get_meta( '_ccbill_ipn_rejected' ) === $reason ) {
+            return;
+        }
+
+        $wcObject->add_order_note( sprintf(
+            /* translators: %s: reason the CCBill notification was rejected */
+            __( 'CCBill notification received but REJECTED: %s', 'woocommerce-payment-gateway-ccbill' ),
+            $reason
+        ) );
+        $wcObject->update_meta_data( '_ccbill_ipn_rejected', $reason );
+        $wcObject->save();
     }
 
     /**
@@ -654,6 +717,17 @@ function wc_gateway_ccbill_init(){
 
         if ( ! isset( $resultValues['subscriptionStatus'] ) || $resultValues['subscriptionStatus'] === '' ) {
             return 'unknown';
+        }
+
+        // subscriptionStatus reflects ACCESS, not billing: a cancelled
+        // subscription keeps status 1 until its paid-through date passes (the
+        // same semantics as "Active=Y" in the CCBill admin).  A set cancelDate
+        // means rebilling is already cancelled, which is what callers here are
+        // asking about.  (Live-observed 2026-10-15: webAdmin cancel returned
+        // subscriptionStatus 1 with cancelDate populated.)
+        $cancelDate = isset( $resultValues['cancelDate'] ) ? $resultValues['cancelDate'] : '';
+        if ( ltrim( $cancelDate, '0' ) !== '' ) {
+            return 'inactive';
         }
 
         return ( $resultValues['subscriptionStatus'] == '1' || $resultValues['subscriptionStatus'] == '2' )
@@ -960,6 +1034,7 @@ function wc_gateway_ccbill_init(){
               const datalinkUsernameTextField = getCcbillInputElement( 'datalink_username' );
               const datalinkPasswordTextField = getCcbillInputElement( 'datalink_password' );
               const saltTextField = getCcbillInputElement('salt');
+              const enforceIpnTokenCheckbox = getCcbillInputElement('enforce_ipn_token');
               
               const advancedMethodFields = [
                 clientAccountNumberAdvancedTextField,
@@ -980,7 +1055,8 @@ function wc_gateway_ccbill_init(){
                 clientSubAccountNumberFormsRecurringTextField,
                 datalinkUsernameTextField,
                 datalinkPasswordTextField,
-                saltTextField
+                saltTextField,
+                enforceIpnTokenCheckbox
               ];
               
               function setFieldRowVisibility(inputElement, isVisible) {
@@ -1728,10 +1804,20 @@ function wc_gateway_ccbill_init(){
           'title'       => __( 'Salt', 'woocommerce-payment-gateway-ccbill' ),
           'type'        => 'text',
           /* translators: The description for the salt form name field */
-          'description' => __( 'The salt value is used by CCBill to verify the hash and can be obtained in one of two ways: (1) Contact client support and receive the salt value, OR (2) Create your own salt value (up to 32 alphanumeric characters) and provide it to client support.', 'woocommerce-payment-gateway-ccbill' ),
+          'description' => __( 'The salt value is used by CCBill to verify the hash and can be obtained in one of two ways: (1) Contact client support and receive the salt value, OR (2) Create your own salt value (up to 32 alphanumeric characters) and provide it to client support. When a Salt is set, payment notifications must carry a matching security digest (formDigest) or they are rejected; leave it empty only if digests are not configured on the CCBill account.', 'woocommerce-payment-gateway-ccbill' ),
           'default'     => '',
           'desc_tip'    => true,
           'placeholder' => ''
+        ),
+        'enforce_ipn_token' => array(
+          /* translators: The title for the IPN token enforcement field */
+          'title'       => __( 'IPN Security Token', 'woocommerce-payment-gateway-ccbill' ),
+          'type'        => 'checkbox',
+          /* translators: The label for the IPN token enforcement field */
+          'label'       => __( 'Require the secret token on payment notifications', 'woocommerce-payment-gateway-ccbill' ),
+          'default'     => 'no',
+          /* translators: %s: the IPN URL including the secret token */
+          'description' => sprintf( __( 'Rejects CCBill webhook posts that do not carry this store\'s secret token, blocking forged notifications. BEFORE enabling, update the webhook URLs configured at CCBill to: <code>%s</code> &mdash; a single URL may be used for all events (they are routed by the eventType field CCBill sends). Customer return/redirect URLs are not affected by this setting.', 'woocommerce-payment-gateway-ccbill' ), esc_html( $this->get_tokenized_ipn_url() ) ),
         ),
         /*
         'test_mode' => array(
@@ -1764,7 +1850,24 @@ function wc_gateway_ccbill_init(){
           'default'     => 'no',
           /* translators: The description for the debug log field */
           'description' => sprintf( __( 'Log CCBill events, such as IPN requests, inside <code>woocommerce/logs/ccbill-%s.txt</code>', 'woocommerce-payment-gateway-ccbill' ), sanitize_file_name( wp_hash( 'ccbill' ) ) ),
+        ),
+        /*
+        Hidden from the UI 2026-10: the force-IPv4 experiment did not prevent the
+        intermittent CCBill timeouts (a 504 "stream timeout" arrived from CCBill's
+        own edge with IPv4 forced, so the stall is on their side).  The setting
+        still works if 'force_ipv4' is set to 'yes' in the stored gateway options,
+        and the field can be restored here if it earns its keep later.
+        'force_ipv4' => array(
+          / * translators: The title for the force IPv4 field * /
+          'title'       => __( 'Force IPv4 for CCBill Requests', 'woocommerce-payment-gateway-ccbill' ),
+          'type'        => 'checkbox',
+          / * translators: The label for the force IPv4 field * /
+          'label'       => __( 'Resolve CCBill API hosts over IPv4 only', 'woocommerce-payment-gateway-ccbill' ),
+          'default'     => 'no',
+          / * translators: The description for the force IPv4 field * /
+          'description' => __( 'Troubleshooting option: if checkout intermittently fails with timeout errors ("0 bytes received") in the debug log, enabling this may help on hosts where IPv6 connections to CCBill hang. Only affects requests to ccbill.com.', 'woocommerce-payment-gateway-ccbill' ),
         )
+        */
       );
     }
 
@@ -2163,23 +2266,28 @@ function wc_gateway_ccbill_init(){
         if ( is_wp_error( $charge ) || empty( $charge['subscriptionId'] ) ) {
 
             if ( is_wp_error( $charge ) ) {
-                $this->logMessage( 'payment declined.  charge is_wp_error.  code: ' . $charge->get_error_code() );
+                $this->logMessage( 'payment declined.  charge is_wp_error.  code: ' . $charge->get_error_code() . '; message: ' . $charge->get_error_message() );
 
                 // An ambiguous timeout means the charge MAY have gone through - warn
                 // the customer off an immediate retry instead of implying a decline.
                 if ( $charge->get_error_code() === 'ccbill_ambiguous_timeout' ) {
                     wc_add_notice( __( 'We could not confirm whether your payment was processed. Please do not submit your payment again. Wait a few minutes, then refresh this page - if the problem persists, contact us before retrying.', 'woocommerce-payment-gateway-ccbill' ), 'error' );
                 }
+                else {
+                    wc_add_notice( $this->get_charge_error_notice( $charge ), 'error' );
+                }
             }
             else {
-                if ($charge['declineText'])
+                if ( ! empty( $charge['declineText'] ) )
                   wc_add_notice( $charge['declineText'], 'error' );
-                else if ($charge['generalMessage'])
+                else if ( ! empty( $charge['generalMessage'] ) )
                   wc_add_notice( $charge['generalMessage'], 'error' );
+                else
+                  wc_add_notice( __( 'Payment declined', 'woocommerce-payment-gateway-ccbill' ), 'error' );
                 $this->logMessage( 'payment declined.  is_wp_error: ' . is_wp_error( $charge ) . '; subscriptionId: ' . ( isset( $charge['subscriptionId'] ) ? $charge['subscriptionId'] : '' ) );
             }
 
-            return;
+            return array( 'result' => 'failure' );
         }
         
         // On success, complete order and save token on subscription
@@ -2515,6 +2623,33 @@ function wc_gateway_ccbill_init(){
         return 'not_charged';
     }
 
+    /**
+     * Shared resolution for a charge whose outcome is unknown: a client-side
+     * timeout, or a gateway-level 5xx with no parseable body.  Returns the
+     * approval array when reconciliation finds the charge landed at CCBill; a
+     * WP_Error ('ccbill_ambiguous_timeout') when the outcome is still unknown,
+     * in which case the order is marked so the next attempt resolves this token
+     * before charging anything new; or the string 'not_charged' when CCBill
+     * confirmed no charge exists and a normal failure is safe.
+     */
+    private function resolve_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt, $failureDescription ) {
+
+        $reconciled = $this->reconcile_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt );
+
+        if ( is_wp_error( $reconciled ) && $order ) {
+            $order->update_meta_data( '_ccbill_ambiguous_token', $paymentToken );
+            $order->update_meta_data( '_ccbill_ambiguous_time', $chargeStartedAt );
+            $order->save();
+            $order->add_order_note( sprintf(
+                /* translators: %s: description of the failed charge request */
+                __( 'The charge request to CCBill failed (%s) and the outcome could not be verified. No further charge will be attempted until this is resolved; the next payment attempt will verify this charge first.', 'woocommerce-payment-gateway-ccbill' ),
+                $failureDescription
+            ) );
+        }
+
+        return $reconciled;
+    }
+
     public function api_charge( $amount, $periodInDays, $isRecurringCharge, $ccbillCurrencyCode, $paymentToken, $order, $subscription ) {
 
         // Get OAuth access token
@@ -2522,11 +2657,11 @@ function wc_gateway_ccbill_init(){
         
         // Return an error if the auth token was not generated correctly
         if ( is_wp_error( $authToken ) ) {
-            echo 'An error occurred while generating an auth token: ' . $authToken;
-            return [
-                'error' => 1,
-                'errorMessage' => 'An error occurred while generating an auth token: ' . $authToken
-            ];
+            $this->logMessage( 'api_charge | failed to obtain backend OAuth token.  code: ' . $authToken->get_error_code() . '; message: ' . $authToken->get_error_message() );
+            return new WP_Error(
+                'ccbill_oauth_error',
+                __( 'Unable to authenticate with CCBill. Please contact the site administrator to verify the gateway\'s Backend API credentials.', 'woocommerce-payment-gateway-ccbill' )
+            );
         }
         
         // PRE-CHARGE RECONCILIATION: if an earlier attempt to charge this order
@@ -2610,7 +2745,10 @@ function wc_gateway_ccbill_init(){
         ];
         
         $postData = [
-            'timeout' => 30,
+            // 60s rather than the previous 30: a timeout here is ambiguous (the
+            // charge may still land at CCBill) and forces a ~40s reconciliation,
+            // so waiting longer is cheaper than giving up early.
+            'timeout' => 60,
             'headers' => [
                 'Cache-Control' => 'no-cache',
                 'Authorization' => 'Bearer ' . $authToken,
@@ -2633,9 +2771,18 @@ function wc_gateway_ccbill_init(){
             ]),
         ];
         
-        $this->logMessage( 'CCBill Post Data: ' . json_encode($postData) );
+        // Log a copy with the bearer token redacted: these tokens carry charge
+        // authority and remain valid for hours, so they must not land in log files.
+        $logPostData = $postData;
+        $logPostData['headers']['Authorization'] = '[REDACTED, length ' . strlen( $authToken ) . ']';
+        $this->logMessage( 'CCBill Post Data: ' . json_encode($logPostData) );
 
         $chargeStartedAt = time();
+
+        // The charge (60s) plus a worst-case reconciliation (~40s) must not be
+        // killed by a shorter PHP max_execution_time: dying mid-charge would
+        // leave the outcome unknown with no reconciliation at all.
+        @set_time_limit( 180 );
 
         $response = wp_remote_post( $url, $postData );
         
@@ -2653,26 +2800,10 @@ function wc_gateway_ccbill_init(){
             // unambiguous - the request never got there.
             if ( stripos( $errorMessage, 'timed out' ) !== false || stripos( $errorMessage, 'timeout' ) !== false ) {
 
-                $reconciled = $this->reconcile_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt );
+                $reconciled = $this->resolve_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt, $errorMessage );
 
-                if ( is_array( $reconciled ) ) {
-                    // The charge completed at CCBill - treat as an approval.
-                    return $reconciled;
-                }
-
-                if ( is_wp_error( $reconciled ) ) {
-                    // Still cannot tell.  Mark the order so the next charge attempt
-                    // resolves this token before charging anything new.
-                    if ( $order ) {
-                        $order->update_meta_data( '_ccbill_ambiguous_token', $paymentToken );
-                        $order->update_meta_data( '_ccbill_ambiguous_time', $chargeStartedAt );
-                        $order->save();
-                        $order->add_order_note( sprintf(
-                            /* translators: %s: network error message */
-                            __( 'The charge request to CCBill timed out and the outcome could not be verified (%s). No further charge will be attempted until this is resolved; the next payment attempt will verify this charge first.', 'woocommerce-payment-gateway-ccbill' ),
-                            $errorMessage
-                        ) );
-                    }
+                // Approval recovered at CCBill, or still unknown (order marked).
+                if ( is_array( $reconciled ) || is_wp_error( $reconciled ) ) {
                     return $reconciled;
                 }
 
@@ -2684,11 +2815,40 @@ function wc_gateway_ccbill_init(){
             return $response;
         }
         
-        // Decode the successful response
+        // Decode the response body
+        $responseCode = (int) wp_remote_retrieve_response_code( $response );
         $responseData = json_decode( wp_remote_retrieve_body( $response ), true );
-        
+
         $this->logMessage( 'Debug Point: 3 response data retrieved: ' . json_encode( $responseData ) );
-        
+
+        if ( ! is_array( $responseData ) ) {
+
+            // The body is not CCBill's JSON (observed live 2026-10-16: an
+            // intermediary answered HTTP 504 with the text body "stream timeout",
+            // and decoding null here was a fatal).  A gateway-level 5xx is as
+            // ambiguous as a client-side timeout - the request may have reached
+            // CCBill and the charge may have landed - so reconcile before
+            // declaring failure.  A 4xx with no JSON body was rejected before
+            // processing and is safe to fail outright.
+            if ( $responseCode >= 500 ) {
+
+                $this->logMessage( 'api_charge | HTTP ' . $responseCode . ' with no parseable body.  Treating as an ambiguous timeout and reconciling.' );
+
+                $reconciled = $this->resolve_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt, 'HTTP ' . $responseCode );
+
+                if ( is_array( $reconciled ) || is_wp_error( $reconciled ) ) {
+                    return $reconciled;
+                }
+
+                $this->logMessage( 'api_charge | HTTP ' . $responseCode . ' confirmed as not-charged; safe to fail normally.' );
+            }
+
+            // Transport-level failure: the notice stays generic for the customer;
+            // the response was already logged in full above.
+            return new WP_Error( 'ccbill_transport_error',
+                sprintf( __( 'CCBill returned an unreadable response (HTTP %d).', 'woocommerce-payment-gateway-ccbill' ), $responseCode ) );
+        }
+
         if ( empty( $responseData['paymentUniqueId'] ) ) {
           
             $errorCode = '';
@@ -2747,6 +2907,37 @@ function wc_gateway_ccbill_init(){
         ];
     }
     
+    /**
+     * Customer-facing notice text for a failed charge attempt.
+     *
+     * Only ccbill_* error codes carry text meant for display (CCBill's own
+     * decline text, or our configuration message); transport-level errors
+     * (cURL / wp_remote_post failures) fall back to a generic notice so
+     * network internals never reach the customer.
+     *
+     * @param WP_Error $error the error returned by api_charge()
+     * @return string
+     */
+    public function get_charge_error_notice( $error ) {
+        $code = $error->get_error_code();
+        if ( ( $code === 'ccbill_error' || $code === 'ccbill_oauth_error' ) && $error->get_error_message() !== '' ) {
+            return $error->get_error_message();
+        }
+        return __( 'Payment declined', 'woocommerce-payment-gateway-ccbill' );
+    }
+
+    /**
+     * Force cURL to resolve CCBill hosts over IPv4 only.
+     *
+     * Hooked on http_api_curl when the force_ipv4 setting is enabled.  Applied
+     * only to ccbill.com URLs so the rest of the site's HTTP is unaffected.
+     */
+    public function force_ipv4_for_ccbill( $handle, $parsed_args, $url ) {
+        if ( defined( 'CURL_IPRESOLVE_V4' ) && is_string( $url ) && strpos( $url, 'ccbill.com' ) !== false ) {
+            curl_setopt( $handle, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4 );
+        }
+    }
+
     function get_oauth_token_frontend() {
       return $this->get_oauth_token($this->frontend_username, $this->frontend_password);
     }
@@ -2884,15 +3075,55 @@ function wc_gateway_ccbill_init(){
       
       // Write all post values to the log for debugging
       $this->log_input_values();
-        
+
+      // Verify the shared-secret token on state-changing background posts.
+      // CheckoutSuccess / CheckoutFailure are customer BROWSER redirects back from
+      // the CCBill form, not background posts: they change no payment state and
+      // are exempt, so return URLs configured without the token keep working.
+      if ( $responseAction !== 'CheckoutSuccess' && $responseAction !== 'CheckoutFailure' ) {
+
+          $postedToken = isset( $_REQUEST['wc_ipn_token'] ) ? sanitize_text_field( $_REQUEST['wc_ipn_token'] ) : '';
+          $tokenValid  = $postedToken !== '' && hash_equals( $this->get_ipn_token(), $postedToken );
+
+          if ( ! $tokenValid ) {
+
+              if ( $this->enforce_ipn_token ) {
+                  $this->logMessage( 'ccbill | IPN Response | REJECTED: missing or invalid wc_ipn_token.' );
+                  wp_die( 'Invalid token', 'Invalid Token', array( 'response' => 200 ) );
+              }
+
+              // Enforcement off: allow the request, but leave a trail so the
+              // merchant can confirm CCBill is sending the token before enabling.
+              $this->logMessage( 'ccbill | IPN Response | wc_ipn_token missing or invalid (enforcement is OFF; request allowed).  Update the webhook URLs at CCBill to the tokenized URL shown in the plugin settings, then enable enforcement.' );
+          }
+      }
+
       switch($responseAction){
         case 'CheckoutSuccess': //print('Checkout Success');
                                 // clear the cart if the total matches the order total
                                 if ( $clearCart ) { WC()->cart->empty_cart(); }
+                                // Send the customer straight to the order-received page.  An
+                                // interim "you will be redirected" page here is a second splash
+                                // screen on top of CCBill's own; keep it only as a fallback for
+                                // when earlier output makes a header redirect impossible.
+                                if ( ! headers_sent() ) {
+                                    wp_safe_redirect( $orderReturnUrl );
+                                    exit;
+                                }
                                 wp_die('<script>document.location = "' . $orderReturnUrl . '";</script><p>Thank you for your order.  Your payment has been approved.</p><p>You will now be redirected to the order page.  If you are not redirected automatically, please <a href="' . $orderReturnUrl . '">click here</a></p>', 'Checkout Success', array( 'response' => 200 ) );
           break;
         case 'CheckoutFailure': //wp_die('Checkout Failure');
-                                wp_die('<p>Unfortunately, your payment was declined.</p><p><a href="' . esc_url($cart_url = $woocommerce->cart->get_cart_url()) . '">Return to Cart</a></p>', 'Checkout Failure', array( 'response' => 200 ) );
+                                // The cart was never emptied on a decline, so checkout still has
+                                // the items - send the customer back there to retry, with the
+                                // decline shown as a normal WooCommerce notice.
+                                if ( function_exists( 'wc_add_notice' ) ) {
+                                    wc_add_notice( __( 'Unfortunately, your payment was declined.  Please try again or use a different payment method.', 'woocommerce-payment-gateway-ccbill' ), 'error' );
+                                }
+                                if ( ! headers_sent() ) {
+                                    wp_safe_redirect( wc_get_checkout_url() );
+                                    exit;
+                                }
+                                wp_die('<p>Unfortunately, your payment was declined.</p><p><a href="' . esc_url( wc_get_checkout_url() ) . '">Return to Checkout</a></p>', 'Checkout Failure', array( 'response' => 200 ) );
           break;
         case 'Approval_Post':
         case 'approval_post':   //print('Approval Post');
@@ -2902,16 +3133,24 @@ function wc_gateway_ccbill_init(){
         case 'denial_post':
         case 'NewSaleFailure': wp_die('Failure', 'Failure', array( 'response' => 200 ) );
           break;
-        case 'Rebill_Post': 
-        case 'rebill_post': 
+        case 'Rebill_Post':
+        case 'rebill_post':
         case 'RenewalSuccess':  $this->process_ccbill_rebill_post();
           break;
-        case 'Cancel_Post': 
-        case 'cancel_post': 
+        case 'RenewalFailure':
+          // CCBill retries billing on its own schedule and WooCommerce
+          // Subscriptions manages local retry/on-hold behavior - acknowledge only.
+          $this->logMessage( 'ccbill | IPN Response | RenewalFailure received and acknowledged (no local action).' );
+          wp_die( 'OK', 'OK', array( 'response' => 200 ) );
+          break;
+        case 'Cancel_Post':
+        case 'cancel_post':
         case 'Cancellation':
         case 'Expiration':  $this->process_ccbill_cancellation_post();
           break;
-        default: wp_die( "CCBill IPN Request Failure.  ResponseAction: " . $responseAction, "CCBill IPN", array( 'response' => 200 ) );
+        default:
+          $this->logMessage( 'ccbill | IPN Response | Unhandled eventType "' . $responseAction . '" acknowledged without action.' );
+          wp_die( 'CCBill IPN: unhandled eventType ' . esc_html( $responseAction ), 'CCBill IPN', array( 'response' => 200 ) );
           break;
       }// end switch
 
@@ -3114,6 +3353,18 @@ function wc_gateway_ccbill_init(){
           return;
       }
 
+      // In advanced mode orders are completed server-side from the charge API
+      // response at checkout, never by this post (CCBill's own posts for advanced
+      // transactions do not even carry wc_orderid).  Acknowledge without action:
+      // advanced mode has no Salt, so the digest check below could not stop a
+      // forged post from marking an order as paid via the order-total fallback.
+      if ( $this->advanced_integration ) {
+          $this->logMessage( 'ccbill | process_ccbill_approval_post | advanced integration mode: orders are completed at checkout, so approval posts are acknowledged without local action.' );
+          status_header( 200 );
+          echo 'acknowledged (advanced mode - no local action)';
+          return;
+      }
+
       $orderNumber = -1;
       $tCurrencyCode = -1;
       
@@ -3228,26 +3479,56 @@ function wc_gateway_ccbill_init(){
         $this->logMessage( '$myHash: ' . $myHash );
         $this->logMessage( '$formDigest: ' . $formDigest );
 
-        // Compare form digest if we have one.
-        // Otherwise, compare ingredients
-        if(strlen($formDigest) > 0) {
+        // Digest policy: a configured Salt makes the digest mandatory.  Salt is
+        // required for FlexForms, so it is always set where IPNs are meaningful;
+        // there is no separate "require digest" option.  Without a Salt a digest
+        // cannot be verified anyway, so fall back to the order-total check.
+        $saltConfigured = strlen( trim( (string) $this->salt ) ) > 0;
 
-          if ($formDigest != $myHash) {
+        if ( $saltConfigured && strlen( (string) $formDigest ) > 0 ) {
+
+          // hash_equals: timing-safe, and strict - PHP's loose != would treat a
+          // posted digest of "0" as equal to any computed hash of the form
+          // "0e<digits>" (numeric-string comparison), forging past the check.
+          if ( ! hash_equals( (string) $myHash, (string) $formDigest ) ) {
             $success = false;
             $rejectionReason = __( 'security digest mismatch - the hash computed from this store\'s settings does not match the one CCBill sent. The most common cause is the Salt in the CCBill plugin settings not matching the salt configured on the CCBill account.', 'woocommerce-payment-gateway-ccbill' );
           }
 
         }
+        else if ( $saltConfigured ) {
+
+          // A Salt is configured, so a post without a digest is rejected outright
+          // rather than falling back to the (guessable) order-total comparison.
+          $success = false;
+          $rejectionReason = __( 'the notification did not include a security digest (formDigest). A Salt is configured in the plugin settings, so every payment notification must carry a valid digest. If this was a legitimate payment, verify the same salt is configured on the CCBill account/form; if digests are not in use at CCBill, clear the Salt setting.', 'woocommerce-payment-gateway-ccbill' );
+
+        }
         else {
 
-          if($wCartTotal != $tCartTotal) {
+          if ( strlen( (string) $formDigest ) > 0 ) {
+            // A digest arrived but there is no Salt to verify it with - do not
+            // compare against a hash computed from an empty salt (guaranteed
+            // false rejection of a legitimate payment).
+            $this->logMessage( 'ccbill | process_ccbill_approval_post | a formDigest was received but no Salt is configured, so it cannot be verified.  Falling back to order-total verification.  Set the Salt in the plugin settings to enable full verification.' );
+          }
+
+          // Without a verifiable digest there is nothing cryptographic to check.
+          // Compare the posted amount against the ORDER's total - never against a
+          // copy of the posted value itself, which verifies nothing.  Floats,
+          // with commas stripped, so locale formatting ("1,000.00") cannot
+          // false-reject.  No DataLink involvement: this check is local.
+          $postedTotal        = (float) str_replace( ',', '', (string) $tCartTotal );
+          $expectedOrderTotal = (float) $order->get_total();
+
+          if ( abs( $postedTotal - $expectedOrderTotal ) >= 0.005 ) {
 
              $success = false;
              $rejectionReason = sprintf(
-                 /* translators: 1: amount posted by CCBill, 2: normalized amount expected */
-                 __( 'amount mismatch - the posted amount "%1$s" does not match the expected amount "%2$s" (and no security digest was included to verify against instead).', 'woocommerce-payment-gateway-ccbill' ),
+                 /* translators: 1: amount posted by CCBill, 2: the order total */
+                 __( 'amount mismatch - the posted amount "%1$s" does not match the order total "%2$s", and no security digest was included to verify against instead. Configuring the Salt on both the CCBill account and in the plugin settings enables full verification.', 'woocommerce-payment-gateway-ccbill' ),
                  $tCartTotal,
-                 $wCartTotal
+                 $expectedOrderTotal
              );
 
           }// end if
@@ -3301,8 +3582,15 @@ function wc_gateway_ccbill_init(){
             foreach ( array_values( $subscriptions ) as $subscription ) {
               
                 $this->logMessage( 'saving the CCBill subscription ID ' . $txId  . ' with the woo subscription ' . $subscription->get_id() );
-                
+
                 $subscription->update_meta_data( '_ccbill_subscription_id', $txId );
+                // The meta key is underscore-prefixed (hidden in admin), so also
+                // leave the ID where an admin can see it.
+                $subscription->add_order_note( sprintf(
+                    /* translators: %s: CCBill subscription ID */
+                    __( 'CCBill subscription ID: %s', 'woocommerce-payment-gateway-ccbill' ),
+                    $txId
+                ) );
                 $subscription->save();
             }
         }
@@ -3502,18 +3790,46 @@ function wc_gateway_ccbill_init(){
           return;
       }
 
-      // Verify subscription exists and is active
+      // Verify the rebill with CCBill via DataLink before recording money.
+      // DataLink is required for FlexForms subscriptions, so it is available
+      // wherever a legitimate rebill can occur.  Without credentials the post
+      // cannot be verified and is not acted on - in advanced mode the plugin
+      // initiates renewals itself, so an incoming rebill post is anomalous anyway.
+      if ( ! $this->hasDatalinkCredentials() ) {
+          $this->logMessage( 'ccbill | process_ccbill_rebill_post | REJECTED: DataLink credentials are not configured, so this rebill cannot be verified.' );
+          $this->record_ipn_rejection( $subscription, __( 'renewal could not be verified because DataLink credentials are not configured. The renewal has NOT been recorded. FlexForms subscriptions require DataLink; configure the credentials in the plugin settings.', 'woocommerce-payment-gateway-ccbill' ) );
+          status_header( 200 );
+          echo 'rebill cannot be verified without DataLink';
+          return;
+      }
+
       $remoteSubscriptionIsActive = $this->ccbillSubscriptionIsActive($subscription);
-      
+
       if (!$remoteSubscriptionIsActive) {
+        $this->logMessage( 'ccbill | process_ccbill_rebill_post | REJECTED: CCBill reports this subscription is not active.' );
+        $this->record_ipn_rejection( $subscription, __( 'renewal rejected: CCBill reports this subscription is not active. The renewal has NOT been recorded.', 'woocommerce-payment-gateway-ccbill' ) );
         status_header( 404 );
         echo 'remote subscription is not active';
         return;
       }
-      
-      // Verify currency and amount
-      if ( $wooCurrency !== $subscription->get_currency() ||  $billedAmount !== $subscription->get_total()) {
-         $this->logMessage( 'ccbill | process_ccbill_rebill_post | A subscription was found, but the currency or total do not match expected values.  wooCurrency: ' . $wooCurrency . '; subscription currency: ' .  $subscription->get_currency() . '; billedAmount: ' . $billedAmount . '; subscription total: ' . $subscription->get_total() . ';' );
+
+      // Currency can never legitimately change - reject on mismatch.
+      if ( $wooCurrency !== strtoupper( (string) $subscription->get_currency() ) ) {
+          $this->logMessage( 'ccbill | process_ccbill_rebill_post | REJECTED: posted currency ' . $wooCurrency . ' does not match subscription currency ' . $subscription->get_currency() . '.' );
+          $this->record_ipn_rejection( $subscription, sprintf(
+              /* translators: 1: currency posted by CCBill, 2: the subscription currency */
+              __( 'renewal rejected: the posted currency "%1$s" does not match the subscription currency "%2$s". The renewal has NOT been recorded.', 'woocommerce-payment-gateway-ccbill' ),
+              $wooCurrency,
+              $subscription->get_currency()
+          ) );
+          status_header( 200 );
+          echo 'currency mismatch';
+          return;
+      }
+
+      // Amounts CAN legitimately differ (prorations, discounts) - log only.
+      if ( abs( (float) $billedAmount - (float) $subscription->get_total() ) >= 0.005 ) {
+         $this->logMessage( 'ccbill | process_ccbill_rebill_post | A subscription was found, but the total does not match the expected value.  billedAmount: ' . $billedAmount . '; subscription total: ' . $subscription->get_total() . ';' );
       }
       
       $this->logMessage( 'ccbill | process_ccbill_rebill_post | Looking for existing renewal orders...' );
@@ -3598,6 +3914,12 @@ function wc_gateway_ccbill_init(){
         $renewalOrder->update_status( 'completed' );
       
       $this->logMessage( 'ccbill | process_ccbill_rebill_post | A payment of ' . $billedAmount . ' was recorded.' );
+
+      // A successful, verified rebill supersedes any earlier rejection marker.
+      if ( $subscription->get_meta( '_ccbill_ipn_rejected' ) ) {
+          $subscription->delete_meta_data( '_ccbill_ipn_rejected' );
+          $subscription->save();
+      }
       
       // Sync the next billing date
       if ( ! empty( $nextRenewalDate ) ) {
@@ -3708,6 +4030,21 @@ function wc_gateway_ccbill_init(){
             return;
        }
 
+       // Keyed to the SUBSCRIPTION, not the store's current integration mode: a
+       // store may run Advanced today while legacy FlexForms subscriptions keep
+       // billing at CCBill.  An advanced-driven subscription carries a stored
+       // payment token and is renewed by this plugin; its CCBill charge records
+       // expire naturally at the end of each paid-through period, so acting on
+       // their Cancellation/Expiration posts would cancel subscriptions that are
+       // alive and well.  A FlexForms subscription (no stored token) is billed by
+       // CCBill itself, so its cancellation posts are real and processed below.
+       if ( $subscription->get_meta( '_ccbill_payment_token' ) ) {
+           $this->logMessage( 'ccbill | process_ccbill_cancellation_post | subscription ' . $subscription->get_id() . ' is advanced-driven (stored payment token): cancellation/expiration posts are acknowledged without local action.' );
+           status_header( 200 );
+           echo 'acknowledged (advanced-driven subscription - no local action)';
+           return;
+       }
+
        // When we suspend a subscription we cancel it at CCBill, so CCBill echoes a
        // cancellation IPN back to us.  That is our own doing -- acknowledge it without
        // moving the subscription out of On hold.
@@ -3716,6 +4053,27 @@ function wc_gateway_ccbill_init(){
            status_header( 200 );
            echo 'OK (suspend acknowledged)';
            return;
+       }
+
+       // Verify with CCBill before cancelling locally.  A cancellation post for a
+       // subscription DataLink still reports as active is either forged or racing
+       // CCBill's own state propagation; a non-200 response makes CCBill retry, so
+       // a genuine race self-heals on a later attempt.  Without DataLink
+       // credentials (a misconfigured FlexForms-subscriptions store) the
+       // cancellation proceeds unverified, preserving pre-existing behavior.
+       if ( $this->hasDatalinkCredentials() ) {
+
+           $remoteStatus = $this->getCCBillSubscriptionStatus( $subscription );
+
+           if ( $remoteStatus !== 'inactive' ) {
+               $this->logMessage( 'ccbill | process_ccbill_cancellation_post | DEFERRED: DataLink reports status "' . $remoteStatus . '" for subscription ' . $subscription->get_id() . '; cannot confirm the cancellation.  Responding non-200 so CCBill retries.' );
+               status_header( 409 );
+               echo 'cancellation not confirmed by DataLink; retry later';
+               return;
+           }
+       }
+       else {
+           $this->logMessage( 'ccbill | process_ccbill_cancellation_post | DataLink credentials are not configured; proceeding without remote verification.' );
        }
 
        // Set Sync property so other processes know we're updating the subscription
