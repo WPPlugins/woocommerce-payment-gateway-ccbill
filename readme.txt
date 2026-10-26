@@ -3,7 +3,7 @@ Contributors: CCBill
 Tags: CCBill, payment, gateway, for WooCommerce
 Requires at least: 6.5.0
 Tested up to: 7.1.3
-Stable tag: 3.1.0
+Stable tag: 3.1.1
 License: GPLv2 or later
 License URI: https://ccbill.com/doc/ccbill-woocommerce-module
 
@@ -170,3 +170,6 @@ Subscription support using either integration method will require some account c
 * Added IPN Security Token option for improved security with FlexForms
 * Improved redirect handling after purchase for FlexForms
 * Updates for security and reliability
+
+= 3.1.1 =
+* Resolved an issue where subscriptions may not renew correctly in advanced mode

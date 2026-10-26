@@ -4,7 +4,7 @@
  * Plugin Name: CCBill Payment Gateway for WooCommerce
  * Plugin URI: https://ccbill.com/doc/ccbill-woocommerce-module
  * Description: Accept CCBill payments on your WooCommerce website.
- * Version: 3.1.0
+ * Version: 3.1.1
  * Author: CCBill
  * Author URI: http://www.ccbill.com/
  * License: GPLv2 or later
@@ -2292,7 +2292,10 @@ function wc_gateway_ccbill_init(){
         
         // On success, complete order and save token on subscription
         $order->payment_complete( $charge['subscriptionId'] );
-        
+        $order->update_meta_data( '_ccbill_transaction_id', $charge['subscriptionId'] );
+        $order->update_meta_data( '_ccbill_subscription_id', $charge['subscriptionId'] );
+        $order->save();
+
         if ($this->markVirtualOrdersCompleteWhenPaid && $this->order_contains_only_virtual_products( $order_id ))
           $order->update_status( 'completed' );
         
@@ -2357,25 +2360,60 @@ function wc_gateway_ccbill_init(){
          
           // If a charge is already in complete, stop here
           if ($ccbillTransactionId != null) {
-            $this->logMessage("Order " . $renewalOrderId . " has already been charged 2.  Exiting.");     
+            $this->logMessage("Order " . $renewalOrderId . " has already been charged 2.  Exiting.");
             return;
-          }       
-         
+          }
+
+          // The renewal hook has been seen firing twice back-to-back for the
+          // same subscription, and a charge attempt can stay in flight for
+          // minutes while it reconciles a timeout.  The flags above only cover
+          // the same renewal order, so also refuse while an attempt on this
+          // subscription is still running, and for a short cool-down after one
+          // finishes (long enough to swallow the duplicate run, short enough
+          // not to block a deliberate manual retry).
+          $attemptStartedAt  = (int) $subscription->get_meta( '_ccbill_last_renewal_attempt' );
+          $attemptFinishedAt = (int) $subscription->get_meta( '_ccbill_last_renewal_attempt_finished' );
+          $attemptInFlight   = $attemptStartedAt > 0 && $attemptFinishedAt < $attemptStartedAt && ( time() - $attemptStartedAt ) < 10 * MINUTE_IN_SECONDS;
+          $inCoolDown        = $attemptFinishedAt > 0 && ( time() - $attemptFinishedAt ) < MINUTE_IN_SECONDS;
+
+          if ( $attemptInFlight || $inCoolDown ) {
+            $reason = $attemptInFlight
+                ? sprintf( 'a renewal charge for subscription %d started %ds ago and has not finished', $subscriptionId, time() - $attemptStartedAt )
+                : sprintf( 'a renewal charge for subscription %d finished %ds ago', $subscriptionId, time() - $attemptFinishedAt );
+            $this->logMessage( 'scheduled_subscription_payment.  ' . $reason . '; skipping this run.' );
+            $renewal_order->add_order_note( sprintf(
+                /* translators: %s: why the attempt was skipped */
+                __( 'CCBill renewal charge skipped: %s. Wait a minute before retrying.', 'woocommerce-payment-gateway-ccbill' ),
+                $reason
+            ) );
+            return;
+          }
+
          try {
-           
-            $this->logMessage("Updating renewal order " . $renewalOrderId . " meta to indicate a charge is in progress.");   
-              
+
+            $this->logMessage("Updating renewal order " . $renewalOrderId . " meta to indicate a charge is in progress.");
+
             // Set the charging flag to indicate we are attempting to charge this subscription
             $renewal_order->update_meta_data( '_ccbill_charging', 1 );
             $renewal_order->update_meta_data( '_ccbill_syncing', 1 );
             $renewal_order->save();
-           
+
+            $subscription->update_meta_data( '_ccbill_last_renewal_attempt', time() );
+            $subscription->save();
+
             $this->logMessage( 'scheduled_subscription_payment.  1 subscription: ' . json_encode($subscription)  );
-             
+
             $tokenId = $subscription->get_meta( '_ccbill_payment_token' );
-               
+
             $this->logMessage( 'scheduled_subscription_payment.  tokenId from subscription: ' . $tokenId  );
-            
+
+            if ( empty( $tokenId ) ) {
+                $this->logMessage( 'scheduled_subscription_payment.  subscription ' . $subscriptionId . ' has no stored CCBill payment token; a renewal cannot be charged through the Advanced API.' );
+                $renewal_order->update_status( 'failed',
+                    __( 'CCBill renewal failed: this subscription has no stored CCBill payment token, so it cannot be renewed through the Advanced API. If it was created with FlexForms, CCBill bills it directly and reports the rebill by notification.', 'woocommerce-payment-gateway-ccbill' ) );
+                return;
+            }
+
             $paymentToken = $tokenId;
             // Get the CCBill currency code
             $wooCurrency = $renewal_order->get_currency();
@@ -2412,6 +2450,8 @@ function wc_gateway_ccbill_init(){
             $renewal_order->payment_complete( $charge['subscriptionId'] );
             $renewal_order->add_order_note( __( 'Automatic subscription renewal payment via CCBill.', 'woocommerce-payment-gateway-ccbill' ) );
             $renewal_order->update_meta_data( '_ccbill_charged', 1 );
+            $renewal_order->update_meta_data( '_ccbill_transaction_id', $charge['subscriptionId'] );
+            $renewal_order->update_meta_data( '_ccbill_subscription_id', $charge['subscriptionId'] );
             $renewal_order->save();
             
             if ($this->markVirtualOrdersCompleteWhenPaid && $this->order_contains_only_virtual_products( $renewalOrderId ))
@@ -2424,6 +2464,9 @@ function wc_gateway_ccbill_init(){
            $renewal_order->delete_meta_data( '_ccbill_charging', 1 );
            $renewal_order->delete_meta_data( '_ccbill_syncing', 1 );
            $renewal_order->save();
+
+           $subscription->update_meta_data( '_ccbill_last_renewal_attempt_finished', time() );
+           $subscription->save();
            
            $this->logMessage("Meta charging information removed from rewnewal order " . $renewalOrderId . ".");  
          }
@@ -2474,7 +2517,7 @@ function wc_gateway_ccbill_init(){
 
         // 404 = no charge exists for this token: a definitive negative.
         if ( $code == 404 ) {
-            return [ 'subscriptionIds' => [] ];
+            return [ 'subscriptionIds' => [], 'records' => [] ];
         }
 
         if ( $code != 200 ) {
@@ -2487,20 +2530,36 @@ function wc_gateway_ccbill_init(){
             return new WP_Error( 'ccbill_lookup_failed', 'Payment token lookup returned an unparseable body' );
         }
 
-        // In production the endpoint returns a JSON ARRAY of charge records:
-        //   [{"clientAccnum":947111,"clientSubacc":22,"subscriptionId":"..."}]
-        // CCBill's spec describes a bare object, so accept that shape too.
-        $records = isset( $data['subscriptionId'] ) ? array( $data ) : $data;
+        // In production the endpoint returns a JSON ARRAY of charge records, one
+        // per successful charge ever made on the token, oldest first:
+        //   [{"clientAccnum":947111,"clientSubacc":22,"subscriptionId":"..."}, ...]
+        // Declined charges are not listed.  CCBill's spec describes a bare
+        // object, so accept that shape too.
+        $rawRecords = isset( $data['subscriptionId'] ) ? array( $data ) : $data;
 
         $subscriptionIds = array();
+        $records         = array();
 
-        foreach ( $records as $record ) {
+        foreach ( $rawRecords as $record ) {
             if ( is_array( $record ) && ! empty( $record['subscriptionId'] ) ) {
                 $subscriptionIds[] = (string) $record['subscriptionId'];
+                $records[]         = array(
+                    'subscriptionId' => (string) $record['subscriptionId'],
+                    'clientSubacc'   => isset( $record['clientSubacc'] ) ? (int) $record['clientSubacc'] : null,
+                );
             }
         }
 
-        return [ 'subscriptionIds' => $subscriptionIds ];
+        return [ 'subscriptionIds' => $subscriptionIds, 'records' => $records ];
+    }
+
+    /**
+     * CCBill subscription IDs appear zero-padded to 19 digits in webhooks
+     * ("0126288401000032063") and unpadded in API responses ("126288401000032063").
+     * Compare them in one form.
+     */
+    private function normalize_ccbill_id( $ccbillId ) {
+        return ltrim( trim( (string) $ccbillId ), '0' );
     }
 
     /**
@@ -2508,27 +2567,104 @@ function wc_gateway_ccbill_init(){
      * order?  Used to tell whether the ID returned by a payment-token lookup
      * belongs to an earlier successful charge (renewal tokens are reused) or to
      * the charge we are trying to reconcile.
+     *
+     * The transaction ID is queried through the 'transaction_id' argument rather
+     * than as '_transaction_id' meta: with HPOS it lives in a wc_orders column,
+     * so a meta query never matches it.
      */
     public function ccbill_subscription_already_recorded( $ccbillSubscriptionId ) {
 
-        foreach ( array( '_transaction_id', '_ccbill_transaction_id', '_ccbill_subscription_id' ) as $metaKey ) {
+        $normalized = $this->normalize_ccbill_id( $ccbillSubscriptionId );
 
-            $found = wc_get_orders( [
-                'limit'      => 1,
-                'type'       => 'shop_order',
-                'status'     => array_keys( wc_get_order_statuses() ),
-                'meta_key'   => $metaKey,
-                'meta_value' => $ccbillSubscriptionId,
-                'return'     => 'ids',
-            ] );
+        if ( '' === $normalized ) {
+            return false;
+        }
+
+        $variants = array_unique( array(
+            (string) $ccbillSubscriptionId,
+            $normalized,
+            str_pad( $normalized, 19, '0', STR_PAD_LEFT ),
+        ) );
+
+        $baseArgs = [
+            'limit'  => 1,
+            'type'   => 'shop_order',
+            'status' => array_keys( wc_get_order_statuses() ),
+            'return' => 'ids',
+        ];
+
+        foreach ( $variants as $variant ) {
+
+            $found = wc_get_orders( array_merge( $baseArgs, [ 'transaction_id' => $variant ] ) );
 
             if ( ! empty( $found ) ) {
-                $this->logMessage( 'ccbill_subscription_already_recorded | ' . $ccbillSubscriptionId . ' already recorded on order ' . $found[0] . ' via ' . $metaKey );
+                $this->logMessage( 'ccbill_subscription_already_recorded | ' . $ccbillSubscriptionId . ' already recorded on order ' . $found[0] . ' as its transaction ID' );
+                return true;
+            }
+
+            $found = wc_get_orders( array_merge( $baseArgs, [
+                'meta_query' => [
+                    'relation' => 'OR',
+                    [ 'key' => '_ccbill_transaction_id', 'value' => $variant ],
+                    [ 'key' => '_ccbill_subscription_id', 'value' => $variant ],
+                ],
+            ] ) );
+
+            if ( ! empty( $found ) ) {
+                $this->logMessage( 'ccbill_subscription_already_recorded | ' . $ccbillSubscriptionId . ' already recorded on order ' . $found[0] . ' in CCBill meta' );
                 return true;
             }
         }
 
         return false;
+    }
+
+    /**
+     * Every CCBill charge ID already attached to this order, its subscription,
+     * and the subscription's parent/renewal orders.  Lookups on a reused
+     * renewal token list all of these, and none of them can be the charge we
+     * are reconciling.  Returned normalized (see normalize_ccbill_id).
+     */
+    private function get_known_ccbill_charge_ids( $order, $subscription ) {
+
+        $orders = array();
+        $ids    = array();
+
+        if ( $order ) {
+            $orders[ $order->get_id() ] = $order;
+        }
+
+        if ( ! $subscription && $order && function_exists( 'wcs_get_subscriptions_for_renewal_order' ) ) {
+            $subscriptions = wcs_get_subscriptions_for_renewal_order( $order );
+            if ( is_array( $subscriptions ) && ! empty( $subscriptions ) ) {
+                $subscription = reset( $subscriptions );
+            }
+        }
+
+        if ( $subscription && method_exists( $subscription, 'get_related_orders' ) ) {
+
+            $ids[] = $subscription->get_meta( '_ccbill_subscription_id' );
+
+            $related = $subscription->get_related_orders( 'all', 'any' );
+
+            if ( is_array( $related ) ) {
+                foreach ( $related as $relatedOrder ) {
+                    if ( $relatedOrder instanceof WC_Order ) {
+                        $orders[ $relatedOrder->get_id() ] = $relatedOrder;
+                    }
+                }
+            }
+        }
+
+        foreach ( $orders as $knownOrder ) {
+            $ids[] = $knownOrder->get_transaction_id();
+            $ids[] = $knownOrder->get_meta( '_ccbill_transaction_id' );
+            $ids[] = $knownOrder->get_meta( '_ccbill_subscription_id' );
+        }
+
+        $ids = array_filter( array_map( array( $this, 'normalize_ccbill_id' ), $ids ) );
+
+        return array_values( array_unique( $ids ) );
     }
 
     /**
@@ -2558,48 +2694,96 @@ function wc_gateway_ccbill_init(){
      *                               charge on the token, or WP_Error when we
      *                               still cannot tell.
      */
-    private function reconcile_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt ) {
+    /**
+     * Seconds after a charge request STARTS before "no charge on the token" can
+     * be trusted.  Charges that got CCBill's HTTP 504 "stream timeout" (sent at
+     * +30s) have been observed completing server-side up to 125s after the
+     * request began.
+     */
+    const CHARGE_SETTLE_WINDOW = 180;
+
+    /**
+     * Longest a customer-facing checkout request will keep probing before
+     * handing back an ambiguous result (the order is marked and verified again
+     * on the next attempt).  Background renewals wait out the full window.
+     */
+    const CHECKOUT_RECONCILE_WAIT = 75;
+
+    private function reconcile_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt, $clientSubacc = '', $knownSubscriptionIds = array(), $maxWaitSeconds = null ) {
 
         if ( function_exists( 'set_time_limit' ) ) {
-            @set_time_limit( 180 );
+            @set_time_limit( 300 );
         }
 
-        // CCBill has been observed to take up to ~25 seconds to complete a charge
-        // server-side.  A charge we abandoned may still be in flight, so "no charge
-        // found" is only trustworthy once enough time has passed since the charge
+        if ( null === $maxWaitSeconds ) {
+            $maxWaitSeconds = self::CHARGE_SETTLE_WINDOW + 30;
+        }
+
+        $ambiguousError = new WP_Error(
+            'ccbill_ambiguous_timeout',
+            __( 'The payment request timed out and the charge could not be verified. The payment may or may not have been processed.', 'woocommerce-payment-gateway-ccbill' )
+        );
+
+        $knownSubscriptionIds = array_map( array( $this, 'normalize_ccbill_id' ), (array) $knownSubscriptionIds );
+        $probeStartedAt       = time();
+        $backoff              = array( 3, 5, 8, 10, 10 );
+        $probe                = 0;
+
+        // A charge we abandoned may still be in flight, so "no charge found" is
+        // only trustworthy once CHARGE_SETTLE_WINDOW has passed since the charge
         // request STARTED - not since we gave up on it.  Probe on a backoff until
-        // the token shows a charge, the lookup fails, or ~40 seconds have elapsed
-        // from the start of the charge request.
-        foreach ( array( 3, 5, 8, 10, 10 ) as $waitSeconds ) {
+        // the token shows a new charge, the lookup fails, the window elapses, or
+        // this request has waited as long as it is allowed to.
+        while ( true ) {
+
+            $waitSeconds = isset( $backoff[ $probe ] ) ? $backoff[ $probe ] : 15;
+            $probe++;
+
+            if ( ( time() - $probeStartedAt ) + $waitSeconds > $maxWaitSeconds ) {
+                $this->logMessage( 'reconcile_ambiguous_charge | waited ' . ( time() - $probeStartedAt ) . 's of the ' . $maxWaitSeconds . 's allowed in this request without a verdict; leaving the charge marked as ambiguous.' );
+                return $ambiguousError;
+            }
 
             sleep( $waitSeconds );
 
             $lookup = $this->api_lookup_payment_token( $paymentToken, $ccbillCurrencyCode, $authToken );
 
             if ( is_wp_error( $lookup ) ) {
-                return new WP_Error(
-                    'ccbill_ambiguous_timeout',
-                    __( 'The payment request timed out and the charge could not be verified. The payment may or may not have been processed.', 'woocommerce-payment-gateway-ccbill' )
-                );
+                return $ambiguousError;
             }
 
-            // Renewal tokens are reused, so the lookup can surface OLD charges.
-            // Only an unrecorded ID belongs to the attempt we are reconciling;
-            // already-recorded ones mean our charge has not landed (yet) and we
-            // keep probing, same as an empty result.  (Checkout tokens are
-            // single-use and always pass the recorded check.)  Iterate newest-first
-            // on the assumption the records are chronological.
+            // Renewal tokens are reused, so the lookup lists every past charge on
+            // the token.  A record is ours only if it was made on the subaccount
+            // we charged AND is not already attached to this subscription's
+            // orders or recorded anywhere else.  Newest first: the list is
+            // chronological.
             $foundSubscriptionId = '';
-            foreach ( array_reverse( $lookup['subscriptionIds'] ) as $candidateId ) {
-                if ( ! $this->ccbill_subscription_already_recorded( $candidateId ) ) {
-                    $foundSubscriptionId = $candidateId;
-                    break;
+
+            foreach ( array_reverse( $lookup['records'] ) as $record ) {
+
+                $candidateId = $record['subscriptionId'];
+
+                if ( '' !== (string) $clientSubacc && null !== $record['clientSubacc'] && (int) $clientSubacc !== $record['clientSubacc'] ) {
+                    $this->logMessage( 'reconcile_ambiguous_charge | ignoring ' . $candidateId . ': made on subaccount ' . $record['clientSubacc'] . ', this charge went to ' . (int) $clientSubacc );
+                    continue;
                 }
+
+                if ( in_array( $this->normalize_ccbill_id( $candidateId ), $knownSubscriptionIds, true ) ) {
+                    $this->logMessage( 'reconcile_ambiguous_charge | ignoring ' . $candidateId . ': already attached to this subscription\'s orders' );
+                    continue;
+                }
+
+                if ( $this->ccbill_subscription_already_recorded( $candidateId ) ) {
+                    continue;
+                }
+
+                $foundSubscriptionId = $candidateId;
+                break;
             }
 
             if ( ! empty( $foundSubscriptionId ) ) {
 
-                $this->logMessage( 'reconcile_ambiguous_charge | RECOVERED: timed-out charge completed at CCBill as subscription ' . $foundSubscriptionId );
+                $this->logMessage( 'reconcile_ambiguous_charge | RECOVERED: timed-out charge completed at CCBill as subscription ' . $foundSubscriptionId . ' (' . ( time() - $chargeStartedAt ) . 's after the charge request began)' );
 
                 if ( $order ) {
                     $order->add_order_note( sprintf(
@@ -2612,14 +2796,12 @@ function wc_gateway_ccbill_init(){
                 return $this->build_recovered_charge_response( $foundSubscriptionId );
             }
 
-            // Nothing (new) on the token yet.  Only conclude "not charged" once the
-            // charge has had ample time to complete measured from request start.
-            if ( ( time() - $chargeStartedAt ) >= 40 ) {
+            if ( ( time() - $chargeStartedAt ) >= self::CHARGE_SETTLE_WINDOW ) {
                 break;
             }
         }
 
-        $this->logMessage( 'reconcile_ambiguous_charge | CCBill reports no charge on this token ' . ( time() - $chargeStartedAt ) . 's after the charge request began; treating as not charged.' );
+        $this->logMessage( 'reconcile_ambiguous_charge | CCBill reports no new charge on this token ' . ( time() - $chargeStartedAt ) . 's after the charge request began; treating as not charged.' );
         return 'not_charged';
     }
 
@@ -2632,9 +2814,9 @@ function wc_gateway_ccbill_init(){
      * before charging anything new; or the string 'not_charged' when CCBill
      * confirmed no charge exists and a normal failure is safe.
      */
-    private function resolve_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt, $failureDescription ) {
+    private function resolve_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt, $failureDescription, $clientSubacc = '', $knownSubscriptionIds = array(), $maxWaitSeconds = null ) {
 
-        $reconciled = $this->reconcile_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt );
+        $reconciled = $this->reconcile_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt, $clientSubacc, $knownSubscriptionIds, $maxWaitSeconds );
 
         if ( is_wp_error( $reconciled ) && $order ) {
             $order->update_meta_data( '_ccbill_ambiguous_token', $paymentToken );
@@ -2664,6 +2846,17 @@ function wc_gateway_ccbill_init(){
             );
         }
         
+        // Use the recurring account for rebills and the non-recurring account for initial charges
+        $clientSubacc = $isRecurringCharge ? $this->sub_account_charge_recurring : $this->sub_account_charge_nonrecurring;
+
+        // Reconciliation inputs: charges already attached to this subscription
+        // (a reused renewal token lists all of them), and how long this request
+        // may spend verifying.  Renewals run in the background and wait out the
+        // full settle window; a customer at checkout gets an ambiguous result
+        // sooner and the order is verified again on the next attempt.
+        $knownChargeIds       = $this->get_known_ccbill_charge_ids( $order, $subscription );
+        $reconcileWaitSeconds = $isRecurringCharge ? null : self::CHECKOUT_RECONCILE_WAIT;
+
         // PRE-CHARGE RECONCILIATION: if an earlier attempt to charge this order
         // ended ambiguously (timeout with the verification also failing), resolve
         // that attempt before charging anything, or we may double-charge.
@@ -2682,7 +2875,7 @@ function wc_gateway_ccbill_init(){
                 $ambiguousStartedAt = time() - HOUR_IN_SECONDS; // unknown - treat as long past
             }
 
-            $reconciled = $this->reconcile_ambiguous_charge( $ambiguousToken, $ccbillCurrencyCode, $authToken, $order, $ambiguousStartedAt );
+            $reconciled = $this->reconcile_ambiguous_charge( $ambiguousToken, $ccbillCurrencyCode, $authToken, $order, $ambiguousStartedAt, $clientSubacc, $knownChargeIds, $reconcileWaitSeconds );
 
             if ( is_wp_error( $reconciled ) ) {
                 // Still cannot tell - refuse to charge rather than risk doubling.
@@ -2707,9 +2900,6 @@ function wc_gateway_ccbill_init(){
             $this->logMessage( 'api_charge | earlier ambiguous attempt did not result in a charge.  Proceeding with a new charge.' );
         }
 
-        // Use the recurring account for rebills and the non-recurring account for initial charges
-        $clientSubacc = $isRecurringCharge ? $this->sub_account_charge_recurring : $this->sub_account_charge_nonrecurring;
-          
         // Format the amount with two decimal places ex: 10.00
         $formattedAmount = '' . number_format($amount, 2, '.', '');
         
@@ -2779,10 +2969,10 @@ function wc_gateway_ccbill_init(){
 
         $chargeStartedAt = time();
 
-        // The charge (60s) plus a worst-case reconciliation (~40s) must not be
-        // killed by a shorter PHP max_execution_time: dying mid-charge would
-        // leave the outcome unknown with no reconciliation at all.
-        @set_time_limit( 180 );
+        // The charge (60s) plus a worst-case reconciliation (up to the settle
+        // window) must not be killed by a shorter PHP max_execution_time: dying
+        // mid-charge would leave the outcome unknown with no reconciliation at all.
+        @set_time_limit( 300 );
 
         $response = wp_remote_post( $url, $postData );
         
@@ -2800,7 +2990,7 @@ function wc_gateway_ccbill_init(){
             // unambiguous - the request never got there.
             if ( stripos( $errorMessage, 'timed out' ) !== false || stripos( $errorMessage, 'timeout' ) !== false ) {
 
-                $reconciled = $this->resolve_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt, $errorMessage );
+                $reconciled = $this->resolve_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt, $errorMessage, $clientSubacc, $knownChargeIds, $reconcileWaitSeconds );
 
                 // Approval recovered at CCBill, or still unknown (order marked).
                 if ( is_array( $reconciled ) || is_wp_error( $reconciled ) ) {
@@ -2834,7 +3024,7 @@ function wc_gateway_ccbill_init(){
 
                 $this->logMessage( 'api_charge | HTTP ' . $responseCode . ' with no parseable body.  Treating as an ambiguous timeout and reconciling.' );
 
-                $reconciled = $this->resolve_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt, 'HTTP ' . $responseCode );
+                $reconciled = $this->resolve_ambiguous_charge( $paymentToken, $ccbillCurrencyCode, $authToken, $order, $chargeStartedAt, 'HTTP ' . $responseCode, $clientSubacc, $knownChargeIds, $reconcileWaitSeconds );
 
                 if ( is_array( $reconciled ) || is_wp_error( $reconciled ) ) {
                     return $reconciled;
