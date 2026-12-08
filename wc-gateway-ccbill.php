@@ -4,7 +4,7 @@
  * Plugin Name: CCBill Payment Gateway for WooCommerce
  * Plugin URI: https://ccbill.com/doc/ccbill-woocommerce-module
  * Description: Accept CCBill payments on your WooCommerce website.
- * Version: 3.1.1
+ * Version: 3.1.2
  * Author: CCBill
  * Author URI: http://www.ccbill.com/
  * License: GPLv2 or later
@@ -693,7 +693,16 @@ function wc_gateway_ccbill_init(){
      */
     public function getCCBillSubscriptionStatus ( $subscription ) {
 
-        $ccbillSubscriptionId = $subscription->get_meta( '_ccbill_subscription_id' );
+        return $this->getCCBillSubscriptionStatusById( $subscription->get_meta( '_ccbill_subscription_id' ) );
+    }
+
+    /**
+     * Same as getCCBillSubscriptionStatus(), for a CCBill subscription ID that
+     * is not (yet) stored on a WooCommerce subscription.
+     *
+     * @return string 'active' | 'inactive' | 'unknown'
+     */
+    public function getCCBillSubscriptionStatusById ( $ccbillSubscriptionId ) {
 
         if ( empty( $ccbillSubscriptionId ) || ! $this->hasDatalinkCredentials() ) {
             return 'unknown';
@@ -954,19 +963,22 @@ function wc_gateway_ccbill_init(){
     }
 
     /**
-     * Refund a CCBill transaction via DataLink.  Used when a rebill arrives for a
-     * subscription we believe we suspended.
+     * Refund the most recent transaction on a CCBill subscription via DataLink
+     * (refundTransaction takes a subscriptionId, not a transactionId; with no
+     * amount it refunds the latest transaction in full and cancels/expires the
+     * subscription).  Used when a rebill arrives for a subscription we believe
+     * we suspended.
      *
      * @return bool
      */
-    public function refundCCBillTransaction ( $ccbillTransactionId ) {
+    public function refundCCBillTransaction ( $ccbillSubscriptionId ) {
 
         if ( ! $this->hasDatalinkCredentials() ) {
-            $this->logMessage( 'refundCCBillTransaction | DataLink credentials are not configured.  Cannot refund ' . $ccbillTransactionId );
+            $this->logMessage( 'refundCCBillTransaction | DataLink credentials are not configured.  Cannot refund the latest transaction on ' . $ccbillSubscriptionId );
             return false;
         }
 
-        $url = $this->getCCBillDatalinkUrl( 'refundTransaction', $ccbillTransactionId );
+        $url = $this->getCCBillDatalinkUrl( 'refundTransaction', $ccbillSubscriptionId );
 
         $this->logMessage( 'refundCCBillTransaction | issuing request: ' . $this->getRedactedDatalinkUrl( $url ) );
 
@@ -2138,10 +2150,19 @@ function wc_gateway_ccbill_init(){
                       . '&state='          . $fd_state
                       . '&address1='       . $fd_address1
                       . '&wc_orderid='     . $order_id
+                      . '&wc_orderkey='    . rawurlencode( $order->get_order_key() )
                       //. '&referingDestURL='. $this->base_url . '/' . 'finish'
                       . '&orderPay=' . $orderPay
                       . '&formDigest='     . $myHash;
-  
+
+        // CCBill echoes wc_orderkey back on the payment notification.  Mark the
+        // order so the notification handler can insist on it: the digest is a
+        // hash of price and period only, so without the key a digest captured
+        // from one checkout could be replayed against another order of the
+        // same price.  Orders placed before this marker existed are exempt.
+        $order->update_meta_data( '_ccbill_order_key_bound', 'yes' );
+        $order->save();
+
         return array(
           'result' 	     => 'success',
           'redirect'     => $this->liveurl . '?' . $ccbill_args
@@ -3230,7 +3251,10 @@ function wc_gateway_ccbill_init(){
       if( isset($_REQUEST[$prefix . 'wc_orderid']) )
       {
         $order_id = sanitize_text_field($_REQUEST[$prefix . 'wc_orderid']);
-        $initialPrice = sanitize_text_field($_REQUEST[$prefix . 'initialPrice']);
+        // Only the browser return carries initialPrice; webhook and legacy
+        // posts use other field names, and this value only decides whether
+        // to clear the cart.
+        $initialPrice = isset( $_REQUEST[ $prefix . 'initialPrice' ] ) ? sanitize_text_field( $_REQUEST[ $prefix . 'initialPrice' ] ) : -1;
       }
       
       $order = null;
@@ -3278,8 +3302,13 @@ function wc_gateway_ccbill_init(){
           if ( ! $tokenValid ) {
 
               if ( $this->enforce_ipn_token ) {
-                  $this->logMessage( 'ccbill | IPN Response | REJECTED: missing or invalid wc_ipn_token.' );
-                  wp_die( 'Invalid token', 'Invalid Token', array( 'response' => 200 ) );
+                  // Non-200 on purpose.  The response code only reaches CCBill
+                  // (a forged post is never retried whatever we answer), and a
+                  // genuine post rejected here means the webhook URL at CCBill
+                  // lacks the token: if CCBill retries, the sale lands once the
+                  // merchant fixes the URL instead of being dropped for good.
+                  $this->logMessage( 'ccbill | IPN Response | REJECTED: missing or invalid wc_ipn_token.  Responding 403 so CCBill can retry once the webhook URL is corrected.' );
+                  wp_die( 'Invalid token', 'Invalid Token', array( 'response' => 403 ) );
               }
 
               // Enforcement off: allow the request, but leave a trail so the
@@ -3300,7 +3329,7 @@ function wc_gateway_ccbill_init(){
                                     wp_safe_redirect( $orderReturnUrl );
                                     exit;
                                 }
-                                wp_die('<script>document.location = "' . $orderReturnUrl . '";</script><p>Thank you for your order.  Your payment has been approved.</p><p>You will now be redirected to the order page.  If you are not redirected automatically, please <a href="' . $orderReturnUrl . '">click here</a></p>', 'Checkout Success', array( 'response' => 200 ) );
+                                wp_die('<script>document.location = ' . wp_json_encode( esc_url_raw( $orderReturnUrl ) ) . ';</script><p>Thank you for your order.  Your payment has been approved.</p><p>You will now be redirected to the order page.  If you are not redirected automatically, please <a href="' . esc_url( $orderReturnUrl ) . '">click here</a></p>', 'Checkout Success', array( 'response' => 200 ) );
           break;
         case 'CheckoutFailure': //wp_die('Checkout Failure');
                                 // The cart was never emptied on a decline, so checkout still has
@@ -3344,7 +3373,19 @@ function wc_gateway_ccbill_init(){
           break;
       }// end switch
 
-      wp_die('Failure', 'Failure', array( 'response' => 200 ) );
+      // Handlers that return here (instead of calling wp_die themselves) have
+      // already set their status with status_header() and echoed a body.
+      // Ending with wp_die(..., 200) overwrote that status whenever output
+      // buffering was on: the rebill 400/404 and the cancellation 409 all left
+      // the server as 200, so CCBill never redelivered any of them
+      // (live-observed 2026-10-27).  Preserve a status a handler already set.
+      $statusAlreadySet = (int) http_response_code();
+
+      if ( $statusAlreadySet > 0 && 200 !== $statusAlreadySet ) {
+          exit;
+      }
+
+      wp_die('OK', 'OK', array( 'response' => 200 ) );
 
     }
     
@@ -3369,32 +3410,77 @@ function wc_gateway_ccbill_init(){
       return $r;      
     }
     
+    /**
+     * Render one request field for the log.  Secrets are never written (the
+     * IPN token rides in the webhook URL's query string); customer personal
+     * data is masked so the log stays useful for matching a notification to an
+     * order without becoming a copy of the customer record.
+     */
+    private function redact_log_value( $key, $value ) {
+
+      $plainKey = strtolower( preg_replace( '/^x-/i', '', (string) $key ) );
+      $value    = (string) $value;
+
+      // Digests are not secrets (they appear in the customer's own FlexForms
+      // URL) and the mismatch diagnosis depends on seeing them; the Salt that
+      // produces them is never logged.
+      $secretKeys = array( 'wc_ipn_token', 'password', 'username' );
+
+      if ( in_array( $plainKey, $secretKeys, true ) ) {
+        return '[REDACTED, length ' . strlen( $value ) . ']';
+      }
+
+      $personalKeys = array(
+        'email', 'customer_fname', 'customer_lname', 'firstname', 'lastname',
+        'address1', 'address2', 'city', 'state', 'zipcode', 'postalcode', 'phonenumber',
+        'ipaddress', 'last4', 'expdate', 'cardnumber', 'username_x', 'password_x',
+        'bin', 'binbrand', 'bincountry', 'binbank',
+      );
+
+      if ( in_array( $plainKey, $personalKeys, true ) ) {
+
+        if ( $value === '' ) {
+          return '';
+        }
+
+        if ( $plainKey === 'email' && strpos( $value, '@' ) !== false ) {
+          // Keep enough to tell customers apart: first character + domain.
+          list( $local, $domain ) = explode( '@', $value, 2 );
+          return substr( $local, 0, 1 ) . '***@' . $domain;
+        }
+
+        return '[masked, length ' . strlen( $value ) . ']';
+      }
+
+      return $value;
+    }
+
     function log_input_values() {
-      
+
       $this->logMessage( 'GET Values:' );
-      
+
       $r = '';
-      
+
       foreach ( $_GET as $key => $value ) {
         $r .= sanitize_text_field($key)
            . ' = '
-           . sanitize_text_field($value)
+           . $this->redact_log_value( $key, sanitize_text_field( $value ) )
            . ';  ';
       }
-      
+
       $this->logMessage( $r );
-      
+
       $this->logMessage( 'POST Values:' );
-      
+
       $r = '';
-      
+
       foreach ( $_POST as $key => $value ) {
         $r .= sanitize_text_field($key)
            . ' = '
-           . sanitize_text_field($value)
+           . $this->redact_log_value( $key, sanitize_text_field( $value ) )
            . ';  ';
       }
-      
+
       $this->logMessage( $r );
     }
 
@@ -3448,7 +3534,7 @@ function wc_gateway_ccbill_init(){
         }
 
         $candidates = wcs_get_subscriptions( array(
-            'subscriptions_per_page' => 10,
+            'subscriptions_per_page' => -1,
             'subscription_status'    => 'on-hold',
             'meta_query'             => array( array(
                 'key'     => '_ccbill_resume_ambiguous',
@@ -3504,7 +3590,25 @@ function wc_gateway_ccbill_init(){
         $subscription           = $matches[0];
         $previousSubscriptionId = $subscription->get_meta( '_ccbill_prev_subscription_id' );
 
-        $this->logMessage( 'maybe_complete_ambiguous_resume | RECOVERY: IPN for CCBill subscription ' . $ipnSubscriptionId . ' matched ambiguous-resume subscription ' . $subscription->get_id() . ' (email + amount + window).  Completing the reactivation.' );
+        // Email, amount and timing are circumstantial.  Before adopting the
+        // posted subscription ID, confirm with CCBill that it is a live
+        // subscription.  Resume is a FlexForms feature, so DataLink is always
+        // configured where this path can legitimately run; an unverifiable ID
+        // leaves the subscription On hold for manual reconciliation.
+        $remoteStatus = $this->getCCBillSubscriptionStatusById( $ipnSubscriptionId );
+
+        if ( $remoteStatus !== 'active' ) {
+            $this->logMessage( 'maybe_complete_ambiguous_resume | IPN for CCBill subscription ' . $ipnSubscriptionId . ' matched ambiguous-resume subscription ' . $subscription->get_id() . ' on email + amount + window, but DataLink reports the CCBill subscription as "' . $remoteStatus . '".  Refusing to complete the reactivation.' );
+            $this->record_ipn_rejection( $subscription, sprintf(
+                /* translators: 1: CCBill subscription ID from the notification, 2: DataLink status */
+                __( 'a new-sale notification for CCBill subscription %1$s matched this pending reactivation, but CCBill reports that subscription as "%2$s", so it was not adopted. Reconcile manually.', 'woocommerce-payment-gateway-ccbill' ),
+                $ipnSubscriptionId,
+                $remoteStatus
+            ) );
+            return false;
+        }
+
+        $this->logMessage( 'maybe_complete_ambiguous_resume | RECOVERY: IPN for CCBill subscription ' . $ipnSubscriptionId . ' matched ambiguous-resume subscription ' . $subscription->get_id() . ' (email + amount + window) and DataLink confirms it is active.  Completing the reactivation.' );
 
         $subscription->update_meta_data( '_ccbill_subscription_id', $ipnSubscriptionId );
         $subscription->delete_meta_data( '_ccbill_prev_subscription_id' );
@@ -3587,7 +3691,12 @@ function wc_gateway_ccbill_init(){
       $txId = '';
       $success = false;
       $rejectionReason = '';
-      
+      // True when the rejection is one the merchant can fix (Salt, digest,
+      // amount configuration): answered non-200 so CCBill can redeliver after
+      // the fix.  Terminal rejections (unknown or paid order, wrong gateway,
+      // bad order key, forged data) stay 200 - a retry could never succeed.
+      $retriableRejection = false;
+
       if ( isset($_POST['subscription_id']) )
         $this->logMessage( 'ccbill | process_ccbill_approval_post subscription_id is set: ' . $this->getPostValue('subscription_id') );
       if ( isset($_POST['transactionId']) )
@@ -3617,15 +3726,77 @@ function wc_gateway_ccbill_init(){
       // Attempt to retrieve the order and verify the hash
       if($success == true)
       {
-        $order = new WC_Order( $orderNumber );
+        // Bind the notification to a real order of ours before anything else.
+        // new WC_Order() throws on an unknown ID, which a forged post could
+        // trigger at will; wc_get_order() returns false instead.
+        $order = wc_get_order( $orderNumber );
+
+        if ( ! $order instanceof WC_Order ) {
+          $this->logMessage( 'ccbill | process_ccbill_approval_post | REJECTED: order ' . $orderNumber . ' does not exist.' );
+          wp_die('Order not found', 'Order Not Found', array( 'response' => 200 ) );
+        }
+
+        if ( $order->get_payment_method() !== $this->id ) {
+          $success = false;
+          $rejectionReason = sprintf(
+              /* translators: %s: the order's payment method ID */
+              __( 'the order was not placed through CCBill (payment method "%s"), so a CCBill payment notification cannot apply to it.', 'woocommerce-payment-gateway-ccbill' ),
+              $order->get_payment_method()
+          );
+        }
+
+        // An already-paid order is handled after verification (see below):
+        // a verified repeat is acknowledged without touching the order, and an
+        // unverified post must not learn from the response that it is paid.
+        $orderAlreadyPaid = $order->is_paid();
+
+        $payableStatuses = apply_filters( 'woocommerce_valid_order_statuses_for_payment_complete', array( 'on-hold', 'pending', 'failed', 'cancelled' ), $order );
+
+        if ( $success && ! $orderAlreadyPaid && ! $order->has_status( $payableStatuses ) ) {
+          $success = false;
+          $rejectionReason = sprintf(
+              /* translators: %s: the order status */
+              __( 'the order is not awaiting payment (status "%s").', 'woocommerce-payment-gateway-ccbill' ),
+              $order->get_status()
+          );
+        }
+
+        // Order-key binding.  The digest covers price and period only, so a
+        // digest captured from one checkout would verify against any other
+        // pending order of the same price.  The checkout URL carries the order
+        // key as a passthrough field that CCBill echoes back; orders created
+        // since that was added are marked and must present it.
+        $postedOrderKey = (string) $this->getPostValue( $prefix . 'wc_orderkey' );
+
+        if ( $success && $postedOrderKey !== '' ) {
+          if ( ! hash_equals( (string) $order->get_order_key(), $postedOrderKey ) ) {
+            $success = false;
+            $rejectionReason = __( 'the order key in the notification does not belong to this order.', 'woocommerce-payment-gateway-ccbill' );
+          }
+        }
+        else if ( $success && $order->get_meta( '_ccbill_order_key_bound' ) === 'yes' ) {
+          $success = false;
+          $rejectionReason = __( 'the notification did not include the order key (wc_orderkey) that was sent to CCBill at checkout.', 'woocommerce-payment-gateway-ccbill' );
+        }
 
         $tCartTotal = -1;
         $tPeriod = -1;
         $formDigest = $this->getPostValue($prefix . 'formDigest');
 
         if(isset($_POST[$prefix . 'formPrice'])) {
+          // Legacy Approval Post.  It echoes the dynamic-pricing fields under
+          // their form names; the recurring ones must go into the hash too, or
+          // every subscription sale delivered this way mismatches its digest.
           $tCartTotal = $this->getPostValue($prefix . 'formPrice');
           $tPeriod    = $this->getPostValue($prefix . 'formPeriod');
+
+          if ( isset( $_POST[ $prefix . 'formRecurringPrice' ] ) ) {
+            $recurringTotal        = $this->getPostValue( $prefix . 'formRecurringPrice' );
+            $recurringPeriodInDays = $this->getPostValue( $prefix . 'formRecurringPeriod' );
+            if ( isset( $_POST[ $prefix . 'formRebills' ] ) ) {
+              $numRebills = $this->getPostValue( $prefix . 'formRebills' );
+            }
+          }
           $branchNo = 1;
         }
         else if(isset($_POST['billedInitialPrice'])) {
@@ -3654,13 +3825,25 @@ function wc_gateway_ccbill_init(){
         
         $this->logMessage( 'ccbill | process_ccbill_approval_post 2' );
 
-        if ($tCurrencyCode < 0)
-          $tCurrencyCode = $this->getPostValue('billedCurrencyCode') ?? '';
+        // The checkout URL sends currencyCode, and CCBill echoes it back
+        // (prefixed on webhooks) - that echo is exactly the value that went
+        // into the digest, so prefer it over CCBill's own billed currency.
+        if ($tCurrencyCode < 0) {
+          $echoedCurrencyCode = $this->getPostValue( $prefix . 'currencyCode' );
+          $tCurrencyCode = ( $echoedCurrencyCode !== null && $echoedCurrencyCode !== '' )
+              ? $echoedCurrencyCode
+              : ( $this->getPostValue('billedCurrencyCode') ?? '' );
+        }
 
-        $wCartTotal = '' . number_format($tCartTotal, 2, '.', '');
-        
+        // Posted amounts are untrusted strings.  Under PHP 8 number_format()
+        // throws a TypeError on a non-numeric string, so a malformed (or
+        // hostile) post would take the handler down with a 500.  Strip
+        // thousands separators and cast; a garbage value then simply fails
+        // the digest and amount checks below.
+        $wCartTotal = '' . number_format( (float) str_replace( ',', '', (string) $tCartTotal ), 2, '.', '' );
+
         if ($recurringTotal)
-          $wRecurringTotal = '' . number_format($recurringTotal, 2, '.', '');
+          $wRecurringTotal = '' . number_format( (float) str_replace( ',', '', (string) $recurringTotal ), 2, '.', '' );
           
         $this->logMessage( 'ccbill | process_ccbill_approval_post computing hash: $wCartTotal = ' .  $wCartTotal . '; $tPeriod = ' . $tPeriod . '; $wRecurringTotal = ' . $wRecurringTotal . '; $recurringPeriodInDays = ' . $recurringPeriodInDays . '; $numRebills = ' . $numRebills . '; $tCurrencyCode = ' . $tCurrencyCode . '; salt = [REDACTED, length ' . strlen( (string) $this->salt ) . ']');
 
@@ -3675,13 +3858,18 @@ function wc_gateway_ccbill_init(){
         // cannot be verified anyway, so fall back to the order-total check.
         $saltConfigured = strlen( trim( (string) $this->salt ) ) > 0;
 
-        if ( $saltConfigured && strlen( (string) $formDigest ) > 0 ) {
+        if ( ! $success ) {
+          // Already rejected by the order-binding checks above; skip the
+          // digest evaluation so the first (most specific) reason is reported.
+        }
+        else if ( $saltConfigured && strlen( (string) $formDigest ) > 0 ) {
 
           // hash_equals: timing-safe, and strict - PHP's loose != would treat a
           // posted digest of "0" as equal to any computed hash of the form
           // "0e<digits>" (numeric-string comparison), forging past the check.
           if ( ! hash_equals( (string) $myHash, (string) $formDigest ) ) {
             $success = false;
+            $retriableRejection = true;
             $rejectionReason = __( 'security digest mismatch - the hash computed from this store\'s settings does not match the one CCBill sent. The most common cause is the Salt in the CCBill plugin settings not matching the salt configured on the CCBill account.', 'woocommerce-payment-gateway-ccbill' );
           }
 
@@ -3691,6 +3879,7 @@ function wc_gateway_ccbill_init(){
           // A Salt is configured, so a post without a digest is rejected outright
           // rather than falling back to the (guessable) order-total comparison.
           $success = false;
+          $retriableRejection = true;
           $rejectionReason = __( 'the notification did not include a security digest (formDigest). A Salt is configured in the plugin settings, so every payment notification must carry a valid digest. If this was a legitimate payment, verify the same salt is configured on the CCBill account/form; if digests are not in use at CCBill, clear the Salt setting.', 'woocommerce-payment-gateway-ccbill' );
 
         }
@@ -3703,34 +3892,57 @@ function wc_gateway_ccbill_init(){
             $this->logMessage( 'ccbill | process_ccbill_approval_post | a formDigest was received but no Salt is configured, so it cannot be verified.  Falling back to order-total verification.  Set the Salt in the plugin settings to enable full verification.' );
           }
 
-          // Without a verifiable digest there is nothing cryptographic to check.
-          // Compare the posted amount against the ORDER's total - never against a
-          // copy of the posted value itself, which verifies nothing.  Floats,
-          // with commas stripped, so locale formatting ("1,000.00") cannot
-          // false-reject.  No DataLink involvement: this check is local.
+          // Without a verifiable digest there is nothing cryptographic to
+          // check; the order-total comparison below is the only verification.
+          // No DataLink involvement: this check is local.
+
+        }// end if/else
+
+        // Always compare the posted amount against the ORDER's total, digest or
+        // not.  The digest proves the price was one this store generated, not
+        // that it was generated for THIS order.  Floats, with commas stripped,
+        // so locale formatting ("1,000.00") cannot false-reject.  The initial
+        // price sent at checkout is the order total, so a legitimate post always
+        // matches, including $0.00 free-trial orders.
+        if ( $success ) {
+
           $postedTotal        = (float) str_replace( ',', '', (string) $tCartTotal );
           $expectedOrderTotal = (float) $order->get_total();
 
           if ( abs( $postedTotal - $expectedOrderTotal ) >= 0.005 ) {
 
              $success = false;
+             $retriableRejection = true;
              $rejectionReason = sprintf(
                  /* translators: 1: amount posted by CCBill, 2: the order total */
-                 __( 'amount mismatch - the posted amount "%1$s" does not match the order total "%2$s", and no security digest was included to verify against instead. Configuring the Salt on both the CCBill account and in the plugin settings enables full verification.', 'woocommerce-payment-gateway-ccbill' ),
+                 __( 'amount mismatch - the posted amount "%1$s" does not match the order total "%2$s".', 'woocommerce-payment-gateway-ccbill' ),
                  $tCartTotal,
                  $expectedOrderTotal
              );
 
-          }// end if
+             if ( ! $saltConfigured ) {
+                 $rejectionReason .= ' ' . __( 'No security digest was available to verify against instead; configuring the Salt on both the CCBill account and in the plugin settings enables full verification.', 'woocommerce-payment-gateway-ccbill' );
+             }
 
-        }// end if/else
-        
+          }// end if
+        }
+
       }// end if order number was found in arguments
 
       if( $success == true )
       {        
         $this->logMessage( 'ccbill | process_ccbill_approval_post | success is true' );
-        
+
+        // Idempotency: a verified repeat (CCBill redelivery, or the legacy
+        // Approval Post and the webhook both arriving) for an order that is
+        // already paid must not touch it - payment_complete() would be a no-op,
+        // but the meta writes below would still overwrite the stored CCBill IDs
+        // on the order and its subscription.  Acknowledge so CCBill stops.
+        if ( $orderAlreadyPaid ) {
+          $this->logMessage( 'ccbill | process_ccbill_approval_post | order ' . $orderNumber . ' is already paid (status ' . $order->get_status() . '); acknowledging the repeat notification without action.' );
+          wp_die('Success', 'Success', array( 'response' => 200 ) );
+        }
+
         $orderNoteText = 'CCBill payment completed.';
         $customerNoteText = null;
         
@@ -3742,11 +3954,17 @@ function wc_gateway_ccbill_init(){
         $customerNoteText = 'CCBill Subscription ID: ' . $txId;
           
         $orderNoteText .= '  CCBill Transaction ID: ' . $txId;
-        
-        $order = new WC_Order( $orderNumber );
-        
+
+        // An earlier notification for this sale may have been rejected (for
+        // example the legacy Approval Post arriving alongside the webhook);
+        // its note stays in the history, so say that this one supersedes it.
+        $earlierRejection = $order->get_meta( '_ccbill_ipn_rejected' );
+        if ( ! empty( $earlierRejection ) ) {
+          $order->add_order_note( __( 'A verified CCBill payment notification has been received for this order. The rejection noted earlier was for a different, unverifiable notification of the same sale and is superseded.', 'woocommerce-payment-gateway-ccbill' ) );
+        }
+
         if ( $this->debug == true )
-          $order->add_order_note( __( $orderNoteText, 'woocommerce-payment-gateway-ccbill' ) );    
+          $order->add_order_note( __( $orderNoteText, 'woocommerce-payment-gateway-ccbill' ) );
         
         if ($customerNoteText)
         {
@@ -3813,7 +4031,9 @@ function wc_gateway_ccbill_init(){
 
             $rejectedOrder = wc_get_order( $orderNumber );
 
-            if ( $rejectedOrder && $rejectedOrder->get_meta( '_ccbill_ipn_rejected' ) !== $rejectionReason ) {
+            // A paid order needs no "has NOT been marked as paid" note: the
+            // rejected post is a duplicate or a forgery, and the log has it.
+            if ( $rejectedOrder && ! $rejectedOrder->is_paid() && $rejectedOrder->get_meta( '_ccbill_ipn_rejected' ) !== $rejectionReason ) {
 
                 $rejectedOrder->add_order_note( sprintf(
                     /* translators: %s: reason the payment notification was rejected */
@@ -3823,6 +4043,11 @@ function wc_gateway_ccbill_init(){
                 $rejectedOrder->update_meta_data( '_ccbill_ipn_rejected', $rejectionReason );
                 $rejectedOrder->save();
             }
+        }
+
+        if ( $retriableRejection ) {
+            $this->logMessage( 'ccbill | process_ccbill_approval_post | responding 400 so CCBill can redeliver this notification once the configuration is corrected.' );
+            wp_die('Failure: notification could not be verified', 'Failure', array( 'response' => 400 ) );
         }
 
         wp_die('Failure', 'Failure', array( 'response' => 200 ) );
@@ -3863,11 +4088,20 @@ function wc_gateway_ccbill_init(){
       $cardSubType = $this->getPostValue('cardSubType');    
       $paymentType = $this->getPostValue('paymentType');    
       $last4 = $this->getPostValue('last4');    
-      $expDate = $this->getPostValue('expDate');     
-      $wooCurrency = strtoupper( $billedCurrency ?? get_woocommerce_currency() );
+      $expDate = $this->getPostValue('expDate');
+      $accountingCurrency = $this->getPostValue('accountingCurrency');
+
+      // CCBill lets a customer pay in a currency other than the store's.  The
+      // billed* fields are then the customer-side figures (EUR on a USD store)
+      // and the accounting* fields are the settlement in the merchant's
+      // currency.  Record the accounting figures; fall back to billed only
+      // when CCBill omits them.
+      $settledAmount   = ( $accountingAmount !== null && $accountingAmount !== '' ) ? $accountingAmount : $billedAmount;
+      $settledCurrency = ! empty( $accountingCurrency ) ? $accountingCurrency : $billedCurrency;
+      $wooCurrency     = strtoupper( ! empty( $settledCurrency ) ? $settledCurrency : get_woocommerce_currency() );
       $success = !( empty($ccbillTransactionId) || empty($ccbillSubscriptionId) );
-      
-      $this->logMessage( 'ccbill | process_ccbill_rebill_post | ccbillTransactionId = ' . $ccbillTransactionId . '; ccbillSubscriptionId = ' . $ccbillSubscriptionId . '; wooCurrency = ' . $wooCurrency . '; $success = ' . $success );
+
+      $this->logMessage( 'ccbill | process_ccbill_rebill_post | ccbillTransactionId = ' . $ccbillTransactionId . '; ccbillSubscriptionId = ' . $ccbillSubscriptionId . '; billed = ' . $billedAmount . ' ' . $billedCurrency . '; accounting = ' . $accountingAmount . ' ' . $accountingCurrency . '; recording ' . $settledAmount . ' ' . $wooCurrency . '; $success = ' . $success );
       
       if ( $success != true )
       {
@@ -3963,9 +4197,15 @@ function wc_gateway_ccbill_init(){
       // collect -- refund it and leave the subscription suspended rather than reactivating.
       if ( $subscription->get_meta( '_ccbill_prev_subscription_id' ) ) {
 
-          $this->logMessage( 'ccbill | process_ccbill_rebill_post | Rebill received for suspended subscription ' . $subscription->get_id() . ' (status ' . $subscription->get_status() . ', CCBill subscription ' . $ccbillSubscriptionId . ').  Attempting refund of transaction ' . $ccbillTransactionId . '.' );
+          // DataLink's refundTransaction is keyed by SUBSCRIPTION ID and refunds
+          // that subscription's most recent transaction - which is this rebill.
+          // Use the ID stored on our subscription, never a value from the post,
+          // so a forged notification cannot steer the refund elsewhere.
+          $storedCcbillSubscriptionId = $subscription->get_meta( '_ccbill_subscription_id' );
 
-          $refunded = $this->refundCCBillTransaction( $ccbillTransactionId );
+          $this->logMessage( 'ccbill | process_ccbill_rebill_post | Rebill received for suspended subscription ' . $subscription->get_id() . ' (status ' . $subscription->get_status() . ', CCBill subscription ' . $storedCcbillSubscriptionId . ', posted transaction ' . $ccbillTransactionId . ').  Attempting refund of its latest transaction.' );
+
+          $refunded = ! empty( $storedCcbillSubscriptionId ) && $this->refundCCBillTransaction( $storedCcbillSubscriptionId );
 
           $subscription->add_order_note( sprintf(
               /* translators: 1: CCBill transaction ID, 2: refund outcome */
@@ -3988,7 +4228,9 @@ function wc_gateway_ccbill_init(){
       if ( ! $this->hasDatalinkCredentials() ) {
           $this->logMessage( 'ccbill | process_ccbill_rebill_post | REJECTED: DataLink credentials are not configured, so this rebill cannot be verified.' );
           $this->record_ipn_rejection( $subscription, __( 'renewal could not be verified because DataLink credentials are not configured. The renewal has NOT been recorded. FlexForms subscriptions require DataLink; configure the credentials in the plugin settings.', 'woocommerce-payment-gateway-ccbill' ) );
-          status_header( 200 );
+          // Fixable by the merchant - answer non-200 so CCBill can redeliver
+          // once the credentials are entered.
+          status_header( 400 );
           echo 'rebill cannot be verified without DataLink';
           return;
       }
@@ -4018,8 +4260,8 @@ function wc_gateway_ccbill_init(){
       }
 
       // Amounts CAN legitimately differ (prorations, discounts) - log only.
-      if ( abs( (float) $billedAmount - (float) $subscription->get_total() ) >= 0.005 ) {
-         $this->logMessage( 'ccbill | process_ccbill_rebill_post | A subscription was found, but the total does not match the expected value.  billedAmount: ' . $billedAmount . '; subscription total: ' . $subscription->get_total() . ';' );
+      if ( abs( (float) $settledAmount - (float) $subscription->get_total() ) >= 0.005 ) {
+         $this->logMessage( 'ccbill | process_ccbill_rebill_post | A subscription was found, but the total does not match the expected value.  settled amount: ' . $settledAmount . ' ' . $wooCurrency . '; subscription total: ' . $subscription->get_total() . ';' );
       }
       
       $this->logMessage( 'ccbill | process_ccbill_rebill_post | Looking for existing renewal orders...' );
@@ -4031,7 +4273,7 @@ function wc_gateway_ccbill_init(){
       foreach ( $renewalOrders as $renewalOrderId ) {
           $order = wc_get_order( $renewalOrderId );
           
-          if ( $order && in_array( $order->get_status(), [ 'pending', 'failed', 'on-hold' ], true ) && (float) $order->get_total() === (float) $billedAmount ) {
+          if ( $order && in_array( $order->get_status(), [ 'pending', 'failed', 'on-hold' ], true ) && abs( (float) $order->get_total() - (float) $settledAmount ) < 0.005 ) {
               $renewalOrder = $order;              
               
               $this->logMessage( 'ccbill | process_ccbill_rebill_post | Existing renewal order found: ' . $renewalOrderId );
@@ -4079,7 +4321,7 @@ function wc_gateway_ccbill_init(){
           }
           // Ensure the amount matches what the PSP charged (handles proration/discounts)
           $renewalOrder->set_currency( $wooCurrency );
-          $renewalOrder->set_total( $billedAmount );
+          $renewalOrder->set_total( $settledAmount );
           $renewalOrder->save();
 
           $this->logMessage( 'ccbill | process_ccbill_rebill_post | Renewal order created: ' . $renewalOrder->get_id() );
@@ -4090,20 +4332,29 @@ function wc_gateway_ccbill_init(){
       $renewalOrder->update_meta_data( '_ccbill_subscription_id', $ccbillSubscriptionId );
       $renewalOrder->update_meta_data( '_ccbill_transaction_id', $ccbillTransactionId );
       $renewalOrder->set_transaction_id( $ccbillTransactionId );
-      $renewalOrder->add_order_note( sprintf(
-            'Renewal paid via CCBill. Amount: ' . $billedAmount,
-            'YourGateway',
-            $ccbillTransactionId,
-            $billedAmount,
-            $wooCurrency
-      ) );    
+      $renewalNote = sprintf(
+            /* translators: 1: amount, 2: currency, 3: CCBill transaction ID */
+            __( 'Renewal paid via CCBill. Amount: %1$s %2$s. CCBill transaction ID: %3$s', 'woocommerce-payment-gateway-ccbill' ),
+            $settledAmount,
+            $wooCurrency,
+            $ccbillTransactionId
+      );
+      if ( ! empty( $billedCurrency ) && strtoupper( $billedCurrency ) !== $wooCurrency ) {
+          $renewalNote .= ' ' . sprintf(
+                /* translators: 1: amount the customer was billed, 2: the currency they were billed in */
+                __( '(customer billed %1$s %2$s)', 'woocommerce-payment-gateway-ccbill' ),
+                $billedAmount,
+                strtoupper( $billedCurrency )
+          );
+      }
+      $renewalOrder->add_order_note( $renewalNote );
       $renewalOrder->payment_complete( $ccbillTransactionId ); // <-- moves sub forward & sets dates
       $renewalOrder->save();
       
       if ($this->markVirtualOrdersCompleteWhenPaid && $this->order_contains_only_virtual_products( $renewalOrder->get_id() ))
         $renewalOrder->update_status( 'completed' );
       
-      $this->logMessage( 'ccbill | process_ccbill_rebill_post | A payment of ' . $billedAmount . ' was recorded.' );
+      $this->logMessage( 'ccbill | process_ccbill_rebill_post | A payment of ' . $settledAmount . ' ' . $wooCurrency . ' was recorded.' );
 
       // A successful, verified rebill supersedes any earlier rejection marker.
       if ( $subscription->get_meta( '_ccbill_ipn_rejected' ) ) {
@@ -4171,7 +4422,7 @@ function wc_gateway_ccbill_init(){
       $amount = $this->getPostValue('amount'); // Chargeback, Return, Refund, Void
       $currency = $this->getPostValue('currency'); // Chargeback, Return, Refund, Void
       $currencyCode = $this->getPostValue('currencyCode'); // Chargeback, Return, Refund, Void
-      $wooCurrency = strtoupper( $billedCurrency ?? get_woocommerce_currency() );
+      $wooCurrency = strtoupper( ! empty( $currency ) ? $currency : get_woocommerce_currency() );
       $success = !empty($subscriptionId);
       
       $this->logMessage( 'ccbill | process_ccbill_cancellation_post | ccbillTransactionId = ' . $transactionId . '; ccbillSubscriptionId = ' . $subscriptionId . '; wooCurrency = ' . $wooCurrency . '; $success = ' . $success );

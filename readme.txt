@@ -2,8 +2,8 @@
 Contributors: CCBill
 Tags: CCBill, payment, gateway, for WooCommerce
 Requires at least: 6.5.0
-Tested up to: 7.1.3
-Stable tag: 3.1.1
+Tested up to: 7.2
+Stable tag: 3.1.2
 License: GPLv2 or later
 License URI: https://ccbill.com/doc/ccbill-woocommerce-module
 
@@ -173,3 +173,14 @@ Subscription support using either integration method will require some account c
 
 = 3.1.1 =
 * Resolved an issue where subscriptions may not renew correctly in advanced mode
+
+= 3.1.2 =
+* Security: payment notifications are now bound to the order they claim to pay for. The order must have been placed through CCBill and still be awaiting payment, the posted amount must match the order total even when the security digest verifies, and notifications for orders placed from this version on must carry the order key sent to CCBill at checkout. Repeat notifications for an already-paid order are acknowledged without changing it. Credit: Pedro Pinho for the original digest report (fixed in 3.1.0), and the technical review submitted by Katesofie.dk.
+* Security: the IPN security token and customer personal data are no longer written to the debug log in clear text.
+* Security: the automatic refund issued when CCBill bills a suspended subscription now targets the subscription stored in WooCommerce rather than a value from the notification, and a recovered reactivation is confirmed with CCBill via DataLink before it is adopted.
+* Fixed: renewals billed in a currency other than the store's (ex: a customer paying in EUR on a USD store) were rejected; they are now recorded in the store currency using CCBill's accounting amount, with the billed amount noted on the order.
+* Fixed: subscription sales delivered through the legacy Approval Post URL were flagged as a digest mismatch because the recurring price and period were left out of the check. If both the legacy Approval Post URL and the webhook URL are configured at CCBill, the webhook alone is sufficient.
+* Fixed: a notification naming an order that does not exist, or carrying a non-numeric amount, caused a PHP error instead of a clean rejection.
+* Fixed: the notification handler always answered HTTP 200, even when a handler had set another status. A renewal that could not be verified, or a cancellation CCBill's records did not yet confirm, was therefore acknowledged and never redelivered.
+* Changed: notifications rejected for a reason the merchant can correct (missing security token, Salt/digest mismatch, missing digest, amount mismatch, or a renewal arriving without DataLink credentials) now answer with an HTTP 4xx error. CCBill redelivers these, so the sale is recorded once the setting is fixed instead of being dropped. Rejections that could never succeed (unknown or already-paid order, wrong gateway, bad order key, unsupported event) are still acknowledged with HTTP 200.
+* Note for merchants: an incorrect Salt no longer shows up as a rejected notification. CCBill checks the dynamic-pricing digest when its payment form loads, so a wrong Salt blocks the customer at the form with a "requested URL was rejected" error. A "digest mismatch" note on an order therefore points to a legacy Approval Post URL still configured at CCBill (remove it; the webhook URL is sufficient) or to a forged notification.
