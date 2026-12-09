@@ -3,13 +3,15 @@ Contributors: CCBill
 Tags: CCBill, payment, gateway, for WooCommerce
 Requires at least: 6.5.0
 Tested up to: 7.2
-Stable tag: 3.1.2
+Stable tag: 3.2.0
 License: GPLv2 or later
 License URI: https://ccbill.com/doc/ccbill-woocommerce-module
 
 Accept CCBill payments on your WooCommerce website. 
 
 == Description ==
+
+*Security notice for version 3.2.0 (FlexForms merchants):* after updating, sign in to the CCBill admin and set the Webhook URL (and any Background Post URL) on EACH subaccount used by your store to the tokenized URL shown in WooCommerce -> Settings -> Payments -> CCBill, under "IPN Security Token". The plugin shows a notice in the WordPress admin until it has received a notification carrying the token from each subaccount, and then requires the token automatically.
 
 *Note: Version 3.0.0 includes breaking changes.*  When upgrading an existing installation, please make note of your CCBill account values in the WooCommerce -> Settings -> Payments -> CCBill section of the Wordpress admin, as these values may need to be reentered after upgrading.  Version 3.0.0 adds support for recurring payments when used with the official [WooCommerce Subscriptions](https://woocommerce.com/products/woocommerce-subscriptions/) plugin.
 
@@ -182,5 +184,25 @@ Subscription support using either integration method will require some account c
 * Fixed: subscription sales delivered through the legacy Approval Post URL were flagged as a digest mismatch because the recurring price and period were left out of the check. If both the legacy Approval Post URL and the webhook URL are configured at CCBill, the webhook alone is sufficient.
 * Fixed: a notification naming an order that does not exist, or carrying a non-numeric amount, caused a PHP error instead of a clean rejection.
 * Fixed: the notification handler always answered HTTP 200, even when a handler had set another status. A renewal that could not be verified, or a cancellation CCBill's records did not yet confirm, was therefore acknowledged and never redelivered.
-* Changed: notifications rejected for a reason the merchant can correct (missing security token, Salt/digest mismatch, missing digest, amount mismatch, or a renewal arriving without DataLink credentials) now answer with an HTTP 4xx error. CCBill redelivers these, so the sale is recorded once the setting is fixed instead of being dropped. Rejections that could never succeed (unknown or already-paid order, wrong gateway, bad order key, unsupported event) are still acknowledged with HTTP 200.
+* Changed: notifications rejected for a reason the merchant can correct (missing security token, Salt/digest mismatch, missing digest, amount mismatch, or a renewal arriving without DataLink credentials) now answer with an HTTP 4xx error instead of being acknowledged as received. Rejections that could never succeed (unknown or already-paid order, wrong gateway, bad order key, unsupported event) are still acknowledged with HTTP 200.
 * Note for merchants: an incorrect Salt no longer shows up as a rejected notification. CCBill checks the dynamic-pricing digest when its payment form loads, so a wrong Salt blocks the customer at the form with a "requested URL was rejected" error. A "digest mismatch" note on an order therefore points to a legacy Approval Post URL still configured at CCBill (remove it; the webhook URL is sufficient) or to a forged notification.
+
+= 3.1.3 =
+* Fixed: FlexForms renewals were rejected as a currency mismatch, leaving the subscription On hold, when the store currency differs from the currency the CCBill account settles in (introduced in 3.1.2). The renewal is now recorded from whichever of CCBill's billed or accounting amounts is in the subscription's currency.
+* Fixed: a renewal for a subscription that has no CCBill subscription ID stored on it (ex: created on an older version) could not be matched through its original order and was dropped as "subscription not found".
+* Fixed: when DataLink could not answer (wrong DataLink username or password, or the server's IP address not authorised for DataLink at CCBill), renewals were rejected with the misleading reason "CCBill reports this subscription is not active". The note on the subscription now names the DataLink problem.
+* Fixed: subscriptions created with the Advanced integration were never charged at renewal, and stayed On hold, after the store was switched to FlexForms. Renewals are now handled according to how each subscription was created. In Advanced mode, the renewal order of a FlexForms subscription is left pending until CCBill reports the rebill, instead of being marked failed.
+* Fixed: cancelling a subscription that was never paid sent an empty cancellation request to CCBill.
+* Correction to the 3.1.2 notes: CCBill has not been observed to redeliver a notification that was answered with an HTTP error. If a sale or renewal was rejected because of a setting (webhook URL, Salt, DataLink), correct the setting and then mark the order paid manually using the CCBill transaction ID.
+
+= 3.2.0 =
+* Security: the customer return URL (CheckoutSuccess) redirected any visitor to the order-received page of whichever order number was requested, exposing that order's key. The order page is now shown only when the request carries the order's key, or the visitor is logged in as its customer or is paying for it in the current checkout session; otherwise a generic thank-you page is shown. Credit: kta1kri for the report.
+* Security: the IPN Security Token is now required by default on new installations. On existing installations it is switched on automatically once a notification carrying the token has been received from every FlexForms subaccount, and an admin notice explains what to change at CCBill until then. Without the token a payment notification cannot be told apart from a forged one, because every other value in it is visible to the customer during checkout.
+* Security: a payment notification whose CCBill transaction ID is already recorded on another order is rejected.
+* Added: an admin notice when a notification is refused for lacking the token, since CCBill does not send it again.
+* Fixed: a customer return naming an order that does not exist caused a PHP error.
+
+== Upgrade Notice ==
+
+= 3.2.0 =
+Security release. FlexForms merchants: after updating, set the Webhook URL on each CCBill subaccount to the tokenized URL shown in the plugin settings (IPN Security Token). See the notice in your WordPress admin.

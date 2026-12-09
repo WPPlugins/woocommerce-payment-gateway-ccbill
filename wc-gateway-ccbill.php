@@ -4,7 +4,7 @@
  * Plugin Name: CCBill Payment Gateway for WooCommerce
  * Plugin URI: https://ccbill.com/doc/ccbill-woocommerce-module
  * Description: Accept CCBill payments on your WooCommerce website.
- * Version: 3.1.2
+ * Version: 3.2.0
  * Author: CCBill
  * Author URI: http://www.ccbill.com/
  * License: GPLv2 or later
@@ -253,10 +253,13 @@ function wc_gateway_ccbill_init(){
         // Save Settings
         add_action( 'woocommerce_update_options_payment_gateways_' . $this->id, array( $this, 'process_admin_options' ) );
         
-        // Scheduled subscription payment
+        // Scheduled subscription payment.  Registered in every mode: whether this
+        // plugin charges a renewal is decided per subscription (a stored payment
+        // token means it was created through the Advanced API), not by the mode
+        // the store happens to be in today.
+        add_action( 'woocommerce_scheduled_subscription_payment_' . $this->id, array( $this, 'scheduled_subscription_payment' ), 10, 2 );
+
         if ($this->advanced_integration) {
-            
-            add_action( 'woocommerce_scheduled_subscription_payment_' . $this->id, array( $this, 'scheduled_subscription_payment' ), 10, 2 );
             
             add_action( 'woocommerce_subscriptions_changed_failing_payment_method_' . $this->id, array( $this, 'update_failing_payment_method' ), 10, 2 );
         }
@@ -302,8 +305,10 @@ function wc_gateway_ccbill_init(){
           // Suspend / resume are only meaningful for FlexForms, where CCBill drives
           // the billing schedule itself.  In advanced mode this gateway initiates every
           // charge, so an on-hold subscription simply stops being charged locally.
-          if ( $this->advanced_integration || ! $this->is_flexform ) {
-            $this->logMessage("woocommerce_subscription_status_updated | not FlexForms mode; no CCBill-side action needed for status '" . $newStatus . "'.  Exiting.");
+          // A subscription with a stored payment token is charged by this gateway
+          // whatever the store's current mode, so it is treated the same way.
+          if ( $this->advanced_integration || ! $this->is_flexform || $subscription->get_meta( '_ccbill_payment_token' ) ) {
+            $this->logMessage("woocommerce_subscription_status_updated | not a FlexForms subscription; no CCBill-side action needed for status '" . $newStatus . "'.  Exiting.");
             return;
           }
 
@@ -403,6 +408,140 @@ function wc_gateway_ccbill_init(){
         }
 
         return $token;
+    }
+
+    /**
+     * Subaccount numbers are compared zero-padded to CCBill's four digits.
+     */
+    private function normalize_subaccount( $subAccount ) {
+
+        $digits = preg_replace( '/\D/', '', (string) $subAccount );
+
+        return $digits === '' ? '' : str_pad( $digits, 4, '0', STR_PAD_LEFT );
+    }
+
+    /**
+     * The FlexForms subaccounts whose notifications must be seen carrying the
+     * token before the requirement is switched on automatically.  The recurring
+     * subaccount only counts where subscriptions can actually be sold.
+     */
+    public function get_ipn_token_required_subaccounts() {
+
+        $subAccounts = array( $this->normalize_subaccount( $this->sub_account_no ) );
+
+        if ( class_exists( 'WC_Subscriptions' ) ) {
+            $subAccounts[] = $this->normalize_subaccount( $this->sub_account_no_recurring );
+        }
+
+        return array_values( array_unique( array_filter( $subAccounts, 'strlen' ) ) );
+    }
+
+    /**
+     * Subaccounts a token-carrying notification has arrived from, as
+     * subaccount => unix time first seen.
+     */
+    public function get_ipn_token_seen_subaccounts() {
+
+        $seen = get_option( 'wc_gateway_ccbill_ipn_token_seen', array() );
+
+        return is_array( $seen ) ? $seen : array();
+    }
+
+    /**
+     * Called for a notification that carried a valid token.  Stores upgraded
+     * from a version without the token have webhook URLs at CCBill that lack
+     * it, so requiring it outright would drop their sales (CCBill does not
+     * redeliver).  Instead the requirement arms itself once every FlexForms
+     * subaccount has been seen sending the token.  This happens once: a
+     * merchant who switches it off again afterwards is left alone.
+     */
+    private function record_ipn_token_seen() {
+
+        if ( $this->enforce_ipn_token || $this->advanced_integration ) {
+            return;
+        }
+
+        $subAccount = $this->normalize_subaccount( isset( $_REQUEST['clientSubacc'] ) ? sanitize_text_field( $_REQUEST['clientSubacc'] ) : '' );
+
+        if ( $subAccount === '' ) {
+            return;
+        }
+
+        $seen = $this->get_ipn_token_seen_subaccounts();
+
+        if ( ! isset( $seen[ $subAccount ] ) ) {
+            $seen[ $subAccount ] = time();
+            update_option( 'wc_gateway_ccbill_ipn_token_seen', $seen, false );
+            $this->logMessage( 'ccbill | IPN Response | first notification carrying the IPN token received from subaccount ' . $subAccount . '.' );
+        }
+
+        if ( get_option( 'wc_gateway_ccbill_ipn_token_armed' ) ) {
+            return;
+        }
+
+        $required = $this->get_ipn_token_required_subaccounts();
+
+        if ( empty( $required ) ) {
+            return;
+        }
+
+        foreach ( $required as $requiredSubAccount ) {
+            if ( ! isset( $seen[ $requiredSubAccount ] ) ) {
+                return;
+            }
+        }
+
+        $this->update_option( 'enforce_ipn_token', 'yes' );
+        $this->enforce_ipn_token = true;
+        update_option( 'wc_gateway_ccbill_ipn_token_armed', time(), false );
+
+        $this->logMessage( 'ccbill | IPN Response | the IPN token has now been received from every configured subaccount (' . implode( ', ', $required ) . ').  The token requirement has been switched ON automatically.' );
+    }
+
+    /**
+     * A notification was refused for lacking the token.  CCBill does not
+     * redeliver, so if it was genuine the sale is lost unless the merchant
+     * hears about it - remember when, for the admin notice.  Written at most
+     * hourly so forged posts cannot be used to hammer the options table.
+     */
+    private function flag_ipn_token_rejection() {
+
+        if ( $this->advanced_integration ) {
+            return;
+        }
+
+        if ( time() - (int) get_option( 'wc_gateway_ccbill_ipn_token_rejected_at' ) > HOUR_IN_SECONDS ) {
+            update_option( 'wc_gateway_ccbill_ipn_token_rejected_at', time(), false );
+        }
+    }
+
+    /**
+     * Whether the current visitor has shown that an order is theirs: the
+     * request carries the order's key (CCBill echoes it back on the customer's
+     * return), they are logged in as its customer, or it is the order their
+     * checkout session is paying for.
+     */
+    private function visitor_owns_order( $order ) {
+
+        $postedKey = isset( $_REQUEST['wc_orderkey'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['wc_orderkey'] ) ) : '';
+
+        if ( $postedKey !== '' && hash_equals( (string) $order->get_order_key(), $postedKey ) ) {
+            return true;
+        }
+
+        if ( is_user_logged_in() && (int) $order->get_customer_id() > 0 && (int) $order->get_customer_id() === get_current_user_id() ) {
+            return true;
+        }
+
+        if ( function_exists( 'WC' ) && WC()->session ) {
+            foreach ( array( 'order_awaiting_payment', 'store_api_draft_order' ) as $sessionKey ) {
+                if ( (int) WC()->session->get( $sessionKey ) === (int) $order->get_id() ) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -585,6 +724,12 @@ function wc_gateway_ccbill_init(){
 
       $this->logMessage("triggerCCBillCancellation | ccbill subscription ID: $ccbillSubscriptionId");
 
+      // A subscription that was never paid has nothing to cancel at CCBill.
+      if ( empty( $ccbillSubscriptionId ) ) {
+        $this->logMessage("triggerCCBillCancellation | no CCBill subscription ID is stored.  Skipping CCBill-side cancellation.");
+        return false;
+      }
+
       $url = $this->getCCBillDatalinkUrl('cancelSubscription', $ccbillSubscriptionId);
 
       $this->logMessage("triggerCCBillCancellation hit.  Issuing request: " . $this->getRedactedDatalinkUrl($url));
@@ -700,9 +845,12 @@ function wc_gateway_ccbill_init(){
      * Same as getCCBillSubscriptionStatus(), for a CCBill subscription ID that
      * is not (yet) stored on a WooCommerce subscription.
      *
+     * @param bool $cancelledIsInactive when false, a subscription whose billing
+     *                                  is cancelled but whose paid-through period
+     *                                  is still running counts as active
      * @return string 'active' | 'inactive' | 'unknown'
      */
-    public function getCCBillSubscriptionStatusById ( $ccbillSubscriptionId ) {
+    public function getCCBillSubscriptionStatusById ( $ccbillSubscriptionId, $cancelledIsInactive = true ) {
 
         if ( empty( $ccbillSubscriptionId ) || ! $this->hasDatalinkCredentials() ) {
             return 'unknown';
@@ -735,7 +883,7 @@ function wc_gateway_ccbill_init(){
         // asking about.  (Live-observed 2026-10-15: webAdmin cancel returned
         // subscriptionStatus 1 with cancelDate populated.)
         $cancelDate = isset( $resultValues['cancelDate'] ) ? $resultValues['cancelDate'] : '';
-        if ( ltrim( $cancelDate, '0' ) !== '' ) {
+        if ( $cancelledIsInactive && ltrim( $cancelDate, '0' ) !== '' ) {
             return 'inactive';
         }
 
@@ -1821,15 +1969,18 @@ function wc_gateway_ccbill_init(){
           'desc_tip'    => true,
           'placeholder' => ''
         ),
+        // New installs require the token from the start.  A store that already
+        // has saved settings keeps it off until it arms itself (see
+        // record_ipn_token_seen), because its URLs at CCBill may lack the token.
         'enforce_ipn_token' => array(
           /* translators: The title for the IPN token enforcement field */
           'title'       => __( 'IPN Security Token', 'woocommerce-payment-gateway-ccbill' ),
           'type'        => 'checkbox',
           /* translators: The label for the IPN token enforcement field */
           'label'       => __( 'Require the secret token on payment notifications', 'woocommerce-payment-gateway-ccbill' ),
-          'default'     => 'no',
+          'default'     => is_array( get_option( $this->get_option_key(), null ) ) ? 'no' : 'yes',
           /* translators: %s: the IPN URL including the secret token */
-          'description' => sprintf( __( 'Rejects CCBill webhook posts that do not carry this store\'s secret token, blocking forged notifications. BEFORE enabling, update the webhook URLs configured at CCBill to: <code>%s</code> &mdash; a single URL may be used for all events (they are routed by the eventType field CCBill sends). Customer return/redirect URLs are not affected by this setting.', 'woocommerce-payment-gateway-ccbill' ), esc_html( $this->get_tokenized_ipn_url() ) ),
+          'description' => sprintf( __( 'Rejects CCBill notifications that do not carry this store\'s secret token. Without it a forged notification can mark an order as paid. In the CCBill admin, set the Webhook URL (and any Background Post URL) on EACH subaccount to: <code>%s</code> &mdash; a single URL may be used for all events (they are routed by the eventType field CCBill sends). If this box is unticked, it is ticked automatically once a notification carrying the token has arrived from every FlexForms subaccount. Customer return/redirect URLs are not affected by this setting.', 'woocommerce-payment-gateway-ccbill' ), esc_html( $this->get_tokenized_ipn_url() ) ),
         ),
         /*
         'test_mode' => array(
@@ -2361,6 +2512,15 @@ function wc_gateway_ccbill_init(){
          $renewalOrderTotal = $renewal_order->get_total();
          $subscriptionId = $subscription->get_id();
          $this->logMessage( 'scheduled_subscription_payment.  rewnewal_order ID: ' . $renewalOrderId . '; customer_id: ' . $customerId . '; renewalOrderTotal: ' . $renewalOrderTotal . '; subscriptionId: ' . $subscriptionId );
+
+         // No stored payment token but a CCBill subscription ID: this is a
+         // FlexForms subscription.  CCBill bills it on its own schedule and
+         // reports the rebill by notification, which pays this renewal order.
+         // Leave the order pending rather than failing it.
+         if ( ! $subscription->get_meta( '_ccbill_payment_token' ) && $subscription->get_meta( '_ccbill_subscription_id' ) ) {
+            $this->logMessage( 'scheduled_subscription_payment.  subscription ' . $subscriptionId . ' is billed by CCBill (FlexForms); waiting for the rebill notification.  Exiting.' );
+            return;
+         }
          
          // Check to see if there is a charge in progress for this order
          $ccbillCharging = $renewal_order->get_meta( '_ccbill_charging' );
@@ -2593,7 +2753,7 @@ function wc_gateway_ccbill_init(){
      * than as '_transaction_id' meta: with HPOS it lives in a wc_orders column,
      * so a meta query never matches it.
      */
-    public function ccbill_subscription_already_recorded( $ccbillSubscriptionId ) {
+    public function ccbill_subscription_already_recorded( $ccbillSubscriptionId, $excludeOrderId = 0 ) {
 
         $normalized = $this->normalize_ccbill_id( $ccbillSubscriptionId );
 
@@ -2613,6 +2773,10 @@ function wc_gateway_ccbill_init(){
             'status' => array_keys( wc_get_order_statuses() ),
             'return' => 'ids',
         ];
+
+        if ( $excludeOrderId > 0 ) {
+            $baseArgs['exclude'] = array( (int) $excludeOrderId );
+        }
 
         foreach ( $variants as $variant ) {
 
@@ -3261,6 +3425,15 @@ function wc_gateway_ccbill_init(){
       
       if ($order_id > 0)
         $order = wc_get_order( $order_id );
+
+      // wc_get_order() returns false for an unknown ID.
+      if ( ! $order instanceof WC_Order )
+        $order = null;
+
+      // This endpoint is public and order IDs are sequential.  The order's
+      // return URL carries its key, so it is only handed to a visitor who has
+      // shown the order is theirs; anyone else gets the generic thank-you page.
+      $visitorOwnsOrder = ! is_null( $order ) && $this->visitor_owns_order( $order );
         
       $clearCart = false;
       
@@ -3268,7 +3441,7 @@ function wc_gateway_ccbill_init(){
       // If this is not a payment for an order 
       // and the order total matches the cart total 
       // as well as the item counts, clear the cart
-      if ($isOrderPay != '1' && ! is_null($order) && $initialPrice == $order->get_total() && ! is_null(WC()->cart) ){
+      if ($isOrderPay != '1' && $visitorOwnsOrder && $initialPrice == $order->get_total() && ! is_null(WC()->cart) ){
         $cart = WC()->cart;
         
         if ( ! is_null($cart) ){
@@ -3284,7 +3457,12 @@ function wc_gateway_ccbill_init(){
         }  
       }
       
-      $orderReturnUrl = $this->get_return_url( $order );
+      $orderReturnUrl = $visitorOwnsOrder ? $this->get_return_url( $order ) : $this->get_return_url();
+
+      if ( ! is_null( $order ) && ! $visitorOwnsOrder && ( $responseAction === 'CheckoutSuccess' || $responseAction === 'CheckoutFailure' ) ) {
+        $this->logMessage( 'ccbill | IPN Response | return for order ' . $order->get_id() . ' did not carry its order key and the visitor does not own it; using the generic order-received page.' );
+      }
+
       $this->logMessage( 'ccbill | IPN Response | $responseAction 2 = ' . $responseAction . '; logging input values: ');
       
       // Write all post values to the log for debugging
@@ -3299,9 +3477,15 @@ function wc_gateway_ccbill_init(){
           $postedToken = isset( $_REQUEST['wc_ipn_token'] ) ? sanitize_text_field( $_REQUEST['wc_ipn_token'] ) : '';
           $tokenValid  = $postedToken !== '' && hash_equals( $this->get_ipn_token(), $postedToken );
 
+          if ( $tokenValid ) {
+              // Proof that this subaccount's URL at CCBill carries the token.
+              $this->record_ipn_token_seen();
+          }
+
           if ( ! $tokenValid ) {
 
               if ( $this->enforce_ipn_token ) {
+                  $this->flag_ipn_token_rejection();
                   // Non-200 on purpose.  The response code only reaches CCBill
                   // (a forged post is never retried whatever we answer), and a
                   // genuine post rejected here means the webhook URL at CCBill
@@ -3927,6 +4111,17 @@ function wc_gateway_ccbill_init(){
           }// end if
         }
 
+        // A genuine sale always carries a CCBill ID this store has not seen.
+        // One already recorded on another order is a replay of that sale.
+        if ( $success && ! $orderAlreadyPaid && $this->ccbill_subscription_already_recorded( $txId, $order->get_id() ) ) {
+          $success = false;
+          $rejectionReason = sprintf(
+              /* translators: %s: CCBill transaction ID */
+              __( 'the CCBill transaction ID "%s" is already recorded on another order.', 'woocommerce-payment-gateway-ccbill' ),
+              $txId
+          );
+        }
+
       }// end if order number was found in arguments
 
       if( $success == true )
@@ -4165,7 +4360,9 @@ function wc_gateway_ccbill_init(){
               'type'         => 'shop_order',
               'status'       => array_keys( wc_get_order_statuses() ),
               'meta_key'     => '_ccbill_subscription_id',
-              'meta_value'   => $ccbillTransactionId,
+              'meta_value'   => $ccbillSubscriptionId,
+              'orderby'      => 'ID',
+              'order'        => 'ASC',
               'return'       => 'ids',
           ]);
           
@@ -4177,7 +4374,7 @@ function wc_gateway_ccbill_init(){
           {
             $this->logMessage( 'ccbill | process_ccbill_rebill_post | ' . count( $subscriptionOrders ) . ' matching orders were found' );
             
-            $subscriptions = wcs_get_subscriptions_for_order( $subscriptionOrders[0] );
+            $subscriptions = wcs_get_subscriptions_for_order( $subscriptionOrders[0], array( 'order_type' => 'any' ) );
             
             $this->logMessage( 'ccbill | process_ccbill_rebill_post | ' . count( $subscriptions ) . ' found for order ' . $subscriptionOrders[0] );
           }  
@@ -4235,9 +4432,31 @@ function wc_gateway_ccbill_init(){
           return;
       }
 
-      $remoteSubscriptionIsActive = $this->ccbillSubscriptionIsActive($subscription);
+      // Verify against the ID stored on our subscription.  A subscription found
+      // through its parent order has none yet; the posted ID matched that
+      // order's own record, so use it and store it for next time.
+      $storedCcbillSubscriptionId = $subscription->get_meta( '_ccbill_subscription_id' );
+      if ( empty( $storedCcbillSubscriptionId ) ) {
+          $storedCcbillSubscriptionId = $ccbillSubscriptionId;
+          $subscription->update_meta_data( '_ccbill_subscription_id', $ccbillSubscriptionId );
+          $subscription->save();
+      }
 
-      if (!$remoteSubscriptionIsActive) {
+      // A rebill is valid for a subscription cancelled after it was billed, so
+      // a cancel date alone does not make it inactive here.
+      $remoteStatus = $this->getCCBillSubscriptionStatusById( $storedCcbillSubscriptionId, false );
+
+      // No answer is not the same as "inactive": wrong DataLink credentials or
+      // a server IP that is not authorised for DataLink both end up here.
+      if ( $remoteStatus === 'unknown' ) {
+        $this->logMessage( 'ccbill | process_ccbill_rebill_post | REJECTED: DataLink did not return a status for CCBill subscription ' . $storedCcbillSubscriptionId . ', so this rebill cannot be verified.' );
+        $this->record_ipn_rejection( $subscription, __( 'renewal could not be verified because CCBill DataLink did not return a status for this subscription. The renewal has NOT been recorded. Check the DataLink username and password in the plugin settings, and that this server\'s IP address is authorised for DataLink in the CCBill admin.', 'woocommerce-payment-gateway-ccbill' ) );
+        status_header( 400 );
+        echo 'rebill cannot be verified: no DataLink status';
+        return;
+      }
+
+      if ( $remoteStatus !== 'active' ) {
         $this->logMessage( 'ccbill | process_ccbill_rebill_post | REJECTED: CCBill reports this subscription is not active.' );
         $this->record_ipn_rejection( $subscription, __( 'renewal rejected: CCBill reports this subscription is not active. The renewal has NOT been recorded.', 'woocommerce-payment-gateway-ccbill' ) );
         status_header( 404 );
@@ -4245,14 +4464,34 @@ function wc_gateway_ccbill_init(){
         return;
       }
 
-      // Currency can never legitimately change - reject on mismatch.
-      if ( $wooCurrency !== strtoupper( (string) $subscription->get_currency() ) ) {
-          $this->logMessage( 'ccbill | process_ccbill_rebill_post | REJECTED: posted currency ' . $wooCurrency . ' does not match subscription currency ' . $subscription->get_currency() . '.' );
+      // The notification carries two amounts: what the customer was billed and
+      // what the merchant is settled (accounting).  Either can be in a currency
+      // other than the store's - a customer paying in EUR on a USD store, or a
+      // EUR store whose CCBill account settles in USD - so record whichever
+      // pair is in the subscription's own currency.
+      $subscriptionCurrency = strtoupper( (string) $subscription->get_currency() );
+      $postedBilledCurrency     = strtoupper( (string) $billedCurrency );
+      $postedAccountingCurrency = strtoupper( (string) $accountingCurrency );
+
+      if ( $postedBilledCurrency === $subscriptionCurrency && $billedAmount !== null && $billedAmount !== '' ) {
+          $settledAmount = $billedAmount;
+          $wooCurrency   = $subscriptionCurrency;
+      } elseif ( $postedAccountingCurrency === $subscriptionCurrency && $accountingAmount !== null && $accountingAmount !== '' ) {
+          $settledAmount = $accountingAmount;
+          $wooCurrency   = $subscriptionCurrency;
+      }
+
+      $this->logMessage( 'ccbill | process_ccbill_rebill_post | subscription currency ' . $subscriptionCurrency . '; recording ' . $settledAmount . ' ' . $wooCurrency );
+
+      // Neither amount is in the subscription's currency - reject.
+      if ( $wooCurrency !== $subscriptionCurrency ) {
+          $this->logMessage( 'ccbill | process_ccbill_rebill_post | REJECTED: neither the billed currency (' . $postedBilledCurrency . ') nor the accounting currency (' . $postedAccountingCurrency . ') matches subscription currency ' . $subscriptionCurrency . '.' );
           $this->record_ipn_rejection( $subscription, sprintf(
-              /* translators: 1: currency posted by CCBill, 2: the subscription currency */
-              __( 'renewal rejected: the posted currency "%1$s" does not match the subscription currency "%2$s". The renewal has NOT been recorded.', 'woocommerce-payment-gateway-ccbill' ),
-              $wooCurrency,
-              $subscription->get_currency()
+              /* translators: 1: currency the customer was billed in, 2: CCBill accounting currency, 3: the subscription currency */
+              __( 'renewal rejected: neither the billed currency "%1$s" nor the CCBill accounting currency "%2$s" matches the subscription currency "%3$s". The renewal has NOT been recorded.', 'woocommerce-payment-gateway-ccbill' ),
+              $postedBilledCurrency,
+              $postedAccountingCurrency,
+              $subscriptionCurrency
           ) );
           status_header( 200 );
           echo 'currency mismatch';
@@ -4339,7 +4578,7 @@ function wc_gateway_ccbill_init(){
             $wooCurrency,
             $ccbillTransactionId
       );
-      if ( ! empty( $billedCurrency ) && strtoupper( $billedCurrency ) !== $wooCurrency ) {
+      if ( ! empty( $billedCurrency ) && strtoupper( $billedCurrency ) !== $wooCurrency && $billedAmount !== null && $billedAmount !== '' ) {
           $renewalNote .= ' ' . sprintf(
                 /* translators: 1: amount the customer was billed, 2: the currency they were billed in */
                 __( '(customer billed %1$s %2$s)', 'woocommerce-payment-gateway-ccbill' ),
@@ -4729,6 +4968,96 @@ function wc_gateway_ccbill_init(){
   }
 
   add_action( 'admin_notices', 'wc_gateway_ccbill_resume_failure_notice' );
+
+  /**
+   * Tell the shop manager where the store stands on notification security:
+   * that notifications are still unauthenticated, that the token requirement
+   * has just switched itself on, or that a notification was refused.
+   */
+  function wc_gateway_ccbill_ipn_token_notice() {
+
+    if ( ! current_user_can( 'manage_woocommerce' ) || ! function_exists( 'WC' ) ) {
+      return;
+    }
+
+    $screen   = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
+    $screenId = $screen ? (string) $screen->id : '';
+
+    if ( ! in_array( $screenId, array( 'dashboard', 'plugins' ), true )
+         && strpos( $screenId, 'woocommerce' ) === false
+         && strpos( $screenId, 'shop_order' ) === false
+         && strpos( $screenId, 'shop_subscription' ) === false ) {
+      return;
+    }
+
+    $gateways = WC()->payment_gateways() ? WC()->payment_gateways()->payment_gateways() : array();
+    $gateway  = isset( $gateways['wc_gateway_ccbill'] ) ? $gateways['wc_gateway_ccbill'] : null;
+
+    // Advanced mode completes orders at checkout, not from notifications.
+    if ( ! $gateway instanceof WC_Gateway_CCBill || $gateway->enabled !== 'yes' || $gateway->advanced_integration ) {
+      return;
+    }
+
+    $settingsLink = '<a href="' . esc_url( admin_url( 'admin.php?page=wc-settings&tab=checkout&section=wc_gateway_ccbill' ) ) . '">'
+                  . esc_html__( 'CCBill settings', 'woocommerce-payment-gateway-ccbill' ) . '</a>';
+
+    if ( ! $gateway->enforce_ipn_token ) {
+
+      $seen   = $gateway->get_ipn_token_seen_subaccounts();
+      $status = array();
+
+      foreach ( $gateway->get_ipn_token_required_subaccounts() as $subAccount ) {
+        $status[] = sprintf(
+            /* translators: 1: CCBill subaccount number, 2: received / not yet received */
+            __( 'subaccount %1$s: %2$s', 'woocommerce-payment-gateway-ccbill' ),
+            $subAccount,
+            isset( $seen[ $subAccount ] ) ? __( 'received', 'woocommerce-payment-gateway-ccbill' ) : __( 'not yet received', 'woocommerce-payment-gateway-ccbill' )
+        );
+      }
+
+      echo '<div class="notice notice-warning"><p><strong>'
+         . esc_html__( 'CCBill: payment notifications are not yet authenticated', 'woocommerce-payment-gateway-ccbill' )
+         . '</strong><br />'
+         . esc_html__( 'Until the IPN Security Token is required, a forged notification can mark an order as paid. In the CCBill admin, set the Webhook URL (and any Background Post URL) on each subaccount to the tokenized URL shown in the', 'woocommerce-payment-gateway-ccbill' )
+         . ' ' . $settingsLink . '. '
+         . esc_html__( 'The requirement switches on automatically once a notification carrying the token has arrived from each subaccount.', 'woocommerce-payment-gateway-ccbill' )
+         . ( empty( $status ) ? '' : '<br />' . esc_html( ucfirst( implode( '; ', $status ) ) ) . '.' )
+         . '</p></div>';
+
+      return;
+    }
+
+    $armedAt = (int) get_option( 'wc_gateway_ccbill_ipn_token_armed' );
+
+    if ( $armedAt > 0 && time() - $armedAt < WEEK_IN_SECONDS ) {
+      echo '<div class="notice notice-success"><p><strong>'
+         . esc_html__( 'CCBill: payment notifications are now authenticated', 'woocommerce-payment-gateway-ccbill' )
+         . '</strong><br />'
+         . esc_html( sprintf(
+             /* translators: %s: date and time */
+             __( 'A notification carrying the IPN Security Token has arrived from every configured subaccount, so the token was made a requirement automatically on %s. Notifications without it are now refused.', 'woocommerce-payment-gateway-ccbill' ),
+             wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $armedAt )
+         ) )
+         . '</p></div>';
+    }
+
+    $rejectedAt = (int) get_option( 'wc_gateway_ccbill_ipn_token_rejected_at' );
+
+    if ( $rejectedAt > 0 && time() - $rejectedAt < WEEK_IN_SECONDS ) {
+      echo '<div class="notice notice-error"><p><strong>'
+         . esc_html__( 'CCBill: a payment notification was refused', 'woocommerce-payment-gateway-ccbill' )
+         . '</strong><br />'
+         . esc_html( sprintf(
+             /* translators: %s: date and time */
+             __( 'A notification without the IPN Security Token was refused on %s. If it was genuine, that sale or renewal was NOT recorded and CCBill will not send it again: check for orders still Pending payment that CCBill shows as paid, and make sure the Webhook URL on each CCBill subaccount is the tokenized URL shown in the', 'woocommerce-payment-gateway-ccbill' ),
+             wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $rejectedAt )
+         ) )
+         . ' ' . $settingsLink . '.'
+         . '</p></div>';
+    }
+  }
+
+  add_action( 'admin_notices', 'wc_gateway_ccbill_ipn_token_notice' );
 
 }// end init function
 
