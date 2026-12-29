@@ -3,7 +3,7 @@ Contributors: CCBill
 Tags: CCBill, payment, gateway, for WooCommerce
 Requires at least: 6.5.0
 Tested up to: 7.2
-Stable tag: 3.2.0
+Stable tag: 3.2.1
 License: GPLv2 or later
 License URI: https://ccbill.com/doc/ccbill-woocommerce-module
 
@@ -11,7 +11,7 @@ Accept CCBill payments on your WooCommerce website.
 
 == Description ==
 
-*Security notice for version 3.2.0 (FlexForms merchants):* after updating, sign in to the CCBill admin and set the Webhook URL (and any Background Post URL) on EACH subaccount used by your store to the tokenized URL shown in WooCommerce -> Settings -> Payments -> CCBill, under "IPN Security Token". The plugin shows a notice in the WordPress admin until it has received a notification carrying the token from each subaccount, and then requires the token automatically.
+*Security notice for version 3.2.0 (FlexForms merchants):* after updating, sign in to the CCBill admin and set the Webhook URL (and any Background Post URL) on EACH subaccount used by your store to the tokenized URL shown in WooCommerce -> Settings -> Payments -> CCBill, under "IPN Security Token". The plugin shows a notice in the WordPress admin until it has received a notification carrying the token from each subaccount, and then requires the token automatically. From 3.2.1, sale notifications are also verified against your Salt whether or not the token is in use.
 
 *Note: Version 3.0.0 includes breaking changes.*  When upgrading an existing installation, please make note of your CCBill account values in the WooCommerce -> Settings -> Payments -> CCBill section of the Wordpress admin, as these values may need to be reentered after upgrading.  Version 3.0.0 adds support for recurring payments when used with the official [WooCommerce Subscriptions](https://woocommerce.com/products/woocommerce-subscriptions/) plugin.
 
@@ -188,6 +188,7 @@ Subscription support using either integration method will require some account c
 * Note for merchants: an incorrect Salt no longer shows up as a rejected notification. CCBill checks the dynamic-pricing digest when its payment form loads, so a wrong Salt blocks the customer at the form with a "requested URL was rejected" error. A "digest mismatch" note on an order therefore points to a legacy Approval Post URL still configured at CCBill (remove it; the webhook URL is sufficient) or to a forged notification.
 
 = 3.1.3 =
+* Note: 3.1.3 was not published as a separate release. The changes below were first released in 3.2.0.
 * Fixed: FlexForms renewals were rejected as a currency mismatch, leaving the subscription On hold, when the store currency differs from the currency the CCBill account settles in (introduced in 3.1.2). The renewal is now recorded from whichever of CCBill's billed or accounting amounts is in the subscription's currency.
 * Fixed: a renewal for a subscription that has no CCBill subscription ID stored on it (ex: created on an older version) could not be matched through its original order and was dropped as "subscription not found".
 * Fixed: when DataLink could not answer (wrong DataLink username or password, or the server's IP address not authorised for DataLink at CCBill), renewals were rejected with the misleading reason "CCBill reports this subscription is not active". The note on the subscription now names the DataLink problem.
@@ -202,7 +203,16 @@ Subscription support using either integration method will require some account c
 * Added: an admin notice when a notification is refused for lacking the token, since CCBill does not send it again.
 * Fixed: a customer return naming an order that does not exist caused a PHP error.
 
+= 3.2.1 =
+* Security: every sale notification must now be authenticated, regardless of the stored settings. It is accepted only if it carries this store's IPN Security Token or a valid CCBill response digest, which CCBill computes from the transaction and the Salt and which is never shown to the customer. A notification with neither is refused, including when no Salt is configured. In 3.2.0, a site upgraded from an earlier version that had not yet switched to the tokenized URL still accepted an unauthenticated notification. No change is needed at CCBill for stores that have their Salt configured. Credit: kta1kri.
+* Fixed: a FlexForms subscription cancelled by the customer or an admin was moved from Pending Cancellation to Cancelled as soon as CCBill confirmed the cancellation, ending access the customer had already paid for. It now stays in Pending Cancellation until the end of the paid period.
+* Changed: when a subscription is cancelled at CCBill (by the customer through CCBill, or in the CCBill admin), it is now set to Pending Cancellation and remains available until the end of the paid period, instead of being cancelled immediately. To end access at once, cancel the subscription in WooCommerce as well.
+* Changed: renewal and cancellation notifications that carry the IPN Security Token are now acted on without a DataLink lookup. Previously a DataLink lookup that failed or returned nothing caused a genuine renewal to be refused (leaving the subscription On hold) or a cancellation to be ignored.  Notifications without the token are still verified through DataLink. Setting the tokenized Webhook URL at CCBill is the recommended way to make renewals reliable.
+
 == Upgrade Notice ==
+
+= 3.2.1 =
+Security release: completes the 3.2.0 fix for sites upgraded from earlier versions. All sale notifications are now authenticated. Make sure the Salt in the plugin settings matches the Salt on your CCBill subaccounts.
 
 = 3.2.0 =
 Security release. FlexForms merchants: after updating, set the Webhook URL on each CCBill subaccount to the tokenized URL shown in the plugin settings (IPN Security Token). See the notice in your WordPress admin.

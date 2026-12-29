@@ -4,7 +4,7 @@
  * Plugin Name: CCBill Payment Gateway for WooCommerce
  * Plugin URI: https://ccbill.com/doc/ccbill-woocommerce-module
  * Description: Accept CCBill payments on your WooCommerce website.
- * Version: 3.2.0
+ * Version: 3.2.1
  * Author: CCBill
  * Author URI: http://www.ccbill.com/
  * License: GPLv2 or later
@@ -83,6 +83,9 @@ function wc_gateway_ccbill_init(){
     // var $test_mode;
 
     var $enforce_ipn_token;
+
+    // Whether the notification being handled carried this store's IPN token.
+    var $ipn_token_valid = false;
     var $force_ipv4;
 
     // Set while the gateway itself is driving a subscription status change, so the
@@ -541,6 +544,62 @@ function wc_gateway_ccbill_init(){
             }
         }
 
+        return false;
+    }
+
+    /**
+     * Whether a sale notification provably came from CCBill.
+     *
+     * Everything else a sale notification carries (order ID, order key, price,
+     * the dynamic-pricing formDigest) is in the customer's own redirect to the
+     * payment form, so none of it authenticates the sender.  Two values are
+     * never shown to the customer:
+     *
+     *  - this store's IPN token, when the URL configured at CCBill carries it;
+     *  - CCBill's response digest, md5( subscriptionId . '1' . salt ), sent as
+     *    dynamicPricingValidationDigest on webhooks and responseDigest on the
+     *    legacy Approval Post (formula confirmed against a live sale
+     *    2026-12-28).  It cannot be computed without the Salt and is tied to
+     *    one CCBill transaction.
+     *
+     * With neither, the notification is refused: no Salt and no token fails
+     * closed, whatever the stored settings say.
+     */
+    private function sale_notification_is_authentic( $ccbillId ) {
+
+        if ( $this->ipn_token_valid ) {
+            return true;
+        }
+
+        if ( trim( (string) $this->salt ) === '' ) {
+            $this->logMessage( 'ccbill | sale_notification_is_authentic | no IPN token on the request and no Salt configured: cannot authenticate.' );
+            return false;
+        }
+
+        $postedDigest = '';
+
+        foreach ( array( 'dynamicPricingValidationDigest', 'responseDigest' ) as $digestKey ) {
+            $value = (string) $this->getPostValue( $digestKey );
+            if ( $value !== '' ) {
+                $postedDigest = strtolower( $value );
+                break;
+            }
+        }
+
+        if ( $postedDigest === '' ) {
+            $this->logMessage( 'ccbill | sale_notification_is_authentic | no IPN token and no response digest on the request.' );
+            return false;
+        }
+
+        $candidateIds = array_unique( array_filter( array( (string) $ccbillId, (string) $this->getPostValue( 'subscriptionId' ) ), 'strlen' ) );
+
+        foreach ( $candidateIds as $candidateId ) {
+            if ( hash_equals( md5( $candidateId . '1' . $this->salt ), $postedDigest ) ) {
+                return true;
+            }
+        }
+
+        $this->logMessage( 'ccbill | sale_notification_is_authentic | response digest does not match the Salt in the plugin settings.' );
         return false;
     }
 
@@ -1980,7 +2039,7 @@ function wc_gateway_ccbill_init(){
           'label'       => __( 'Require the secret token on payment notifications', 'woocommerce-payment-gateway-ccbill' ),
           'default'     => is_array( get_option( $this->get_option_key(), null ) ) ? 'no' : 'yes',
           /* translators: %s: the IPN URL including the secret token */
-          'description' => sprintf( __( 'Rejects CCBill notifications that do not carry this store\'s secret token. Without it a forged notification can mark an order as paid. In the CCBill admin, set the Webhook URL (and any Background Post URL) on EACH subaccount to: <code>%s</code> &mdash; a single URL may be used for all events (they are routed by the eventType field CCBill sends). If this box is unticked, it is ticked automatically once a notification carrying the token has arrived from every FlexForms subaccount. Customer return/redirect URLs are not affected by this setting.', 'woocommerce-payment-gateway-ccbill' ), esc_html( $this->get_tokenized_ipn_url() ) ),
+          'description' => sprintf( __( 'Rejects CCBill notifications that do not carry this store\'s secret token. Sale notifications are always verified against the Salt as well; the token additionally authenticates renewal and cancellation notifications. In the CCBill admin, set the Webhook URL (and any Background Post URL) on EACH subaccount to: <code>%s</code> &mdash; a single URL may be used for all events (they are routed by the eventType field CCBill sends). If this box is unticked, it is ticked automatically once a notification carrying the token has arrived from every FlexForms subaccount. Customer return/redirect URLs are not affected by this setting.', 'woocommerce-payment-gateway-ccbill' ), esc_html( $this->get_tokenized_ipn_url() ) ),
         ),
         /*
         'test_mode' => array(
@@ -3477,6 +3536,8 @@ function wc_gateway_ccbill_init(){
           $postedToken = isset( $_REQUEST['wc_ipn_token'] ) ? sanitize_text_field( $_REQUEST['wc_ipn_token'] ) : '';
           $tokenValid  = $postedToken !== '' && hash_equals( $this->get_ipn_token(), $postedToken );
 
+          $this->ipn_token_valid = $tokenValid;
+
           if ( $tokenValid ) {
               // Proof that this subaccount's URL at CCBill carries the token.
               $this->record_ipn_token_seen();
@@ -3927,6 +3988,13 @@ function wc_gateway_ccbill_init(){
               __( 'the order was not placed through CCBill (payment method "%s"), so a CCBill payment notification cannot apply to it.', 'woocommerce-payment-gateway-ccbill' ),
               $order->get_payment_method()
           );
+        }
+
+        // Authenticate the sender before anything about the order is weighed.
+        if ( $success && ! $this->sale_notification_is_authentic( $txId ) ) {
+          $success = false;
+          $retriableRejection = true;
+          $rejectionReason = __( 'the notification could not be authenticated: it carried neither this store\'s IPN security token nor a valid CCBill response digest. Check that the Salt in the plugin settings matches the Salt on the CCBill subaccount, and that the Webhook URL at CCBill is the tokenized URL shown in the plugin settings.', 'woocommerce-payment-gateway-ccbill' );
         }
 
         // An already-paid order is handled after verification (see below):
@@ -4417,14 +4485,24 @@ function wc_gateway_ccbill_init(){
           return;
       }
 
-      // Verify the rebill with CCBill via DataLink before recording money.
-      // DataLink is required for FlexForms subscriptions, so it is available
-      // wherever a legitimate rebill can occur.  Without credentials the post
-      // cannot be verified and is not acted on - in advanced mode the plugin
-      // initiates renewals itself, so an incoming rebill post is anomalous anyway.
-      if ( ! $this->hasDatalinkCredentials() ) {
+      // A notification carrying this store's IPN token is authenticated: only
+      // CCBill holds the tokenized URL.  It is acted on without asking DataLink,
+      // whose status lookup has been seen answering "no record" for a live
+      // subscription (2026-12-28) - and CCBill does not resend a notification
+      // we refuse, so a failed lookup would lose the renewal for good.
+      //
+      // Without the token nothing in the post proves who sent it, so the
+      // rebill is verified with CCBill via DataLink before recording money.
+      // Without credentials it cannot be verified and is not acted on - in
+      // advanced mode the plugin initiates renewals itself, so an incoming
+      // rebill post is anomalous anyway.
+      if ( $this->ipn_token_valid ) {
+          $this->logMessage( 'ccbill | process_ccbill_rebill_post | notification authenticated by the IPN token; DataLink verification not required.' );
+      }
+
+      if ( ! $this->ipn_token_valid && ! $this->hasDatalinkCredentials() ) {
           $this->logMessage( 'ccbill | process_ccbill_rebill_post | REJECTED: DataLink credentials are not configured, so this rebill cannot be verified.' );
-          $this->record_ipn_rejection( $subscription, __( 'renewal could not be verified because DataLink credentials are not configured. The renewal has NOT been recorded. FlexForms subscriptions require DataLink; configure the credentials in the plugin settings.', 'woocommerce-payment-gateway-ccbill' ) );
+          $this->record_ipn_rejection( $subscription, __( 'renewal could not be verified: the notification did not carry the IPN security token and DataLink credentials are not configured. The renewal has NOT been recorded. Set the Webhook URL at CCBill to the tokenized URL shown in the plugin settings, and configure the DataLink credentials (FlexForms subscriptions require DataLink).', 'woocommerce-payment-gateway-ccbill' ) );
           // Fixable by the merchant - answer non-200 so CCBill can redeliver
           // once the credentials are entered.
           status_header( 400 );
@@ -4444,13 +4522,15 @@ function wc_gateway_ccbill_init(){
 
       // A rebill is valid for a subscription cancelled after it was billed, so
       // a cancel date alone does not make it inactive here.
-      $remoteStatus = $this->getCCBillSubscriptionStatusById( $storedCcbillSubscriptionId, false );
+      $remoteStatus = $this->ipn_token_valid
+          ? 'active'
+          : $this->getCCBillSubscriptionStatusById( $storedCcbillSubscriptionId, false );
 
       // No answer is not the same as "inactive": wrong DataLink credentials or
       // a server IP that is not authorised for DataLink both end up here.
       if ( $remoteStatus === 'unknown' ) {
         $this->logMessage( 'ccbill | process_ccbill_rebill_post | REJECTED: DataLink did not return a status for CCBill subscription ' . $storedCcbillSubscriptionId . ', so this rebill cannot be verified.' );
-        $this->record_ipn_rejection( $subscription, __( 'renewal could not be verified because CCBill DataLink did not return a status for this subscription. The renewal has NOT been recorded. Check the DataLink username and password in the plugin settings, and that this server\'s IP address is authorised for DataLink in the CCBill admin.', 'woocommerce-payment-gateway-ccbill' ) );
+        $this->record_ipn_rejection( $subscription, __( 'renewal could not be verified: the notification did not carry the IPN security token, and CCBill DataLink did not return a status for this subscription. The renewal has NOT been recorded. Set the Webhook URL at CCBill to the tokenized URL shown in the plugin settings so renewals no longer depend on DataLink. Otherwise check the DataLink username and password in the plugin settings, and that this server\'s IP address is authorised for DataLink in the CCBill admin.', 'woocommerce-payment-gateway-ccbill' ) );
         status_header( 400 );
         echo 'rebill cannot be verified: no DataLink status';
         return;
@@ -4741,7 +4821,14 @@ function wc_gateway_ccbill_init(){
        // a genuine race self-heals on a later attempt.  Without DataLink
        // credentials (a misconfigured FlexForms-subscriptions store) the
        // cancellation proceeds unverified, preserving pre-existing behavior.
-       if ( $this->hasDatalinkCredentials() ) {
+       //
+       // A notification carrying the IPN token is already authenticated and is
+       // acted on directly: DataLink's status lookup can fail for a live
+       // subscription, and CCBill does not resend a notification we defer.
+       if ( $this->ipn_token_valid ) {
+           $this->logMessage( 'ccbill | process_ccbill_cancellation_post | notification authenticated by the IPN token; DataLink verification not required.' );
+       }
+       else if ( $this->hasDatalinkCredentials() ) {
 
            $remoteStatus = $this->getCCBillSubscriptionStatus( $subscription );
 
@@ -4774,9 +4861,14 @@ function wc_gateway_ccbill_init(){
           status_header( 404 ); echo 'subscription not found'; return;
       }
       
-      // If already cancelled, return success
-      $status = $subscription->get_status(); // 'active', 'on-hold', 'cancelled', 'pending-cancellation', etc.
-      if ( in_array( $status, [ 'cancelled', 'pending-cancellation', 'expired' ], true ) ) {
+      // If already cancelled, return success.  'pending-cancel' is the status
+      // WooCommerce Subscriptions gives a subscription cancelled by the customer
+      // or an admin: billing has stopped but the paid-for period is still
+      // running, and WooCommerce Subscriptions ends it itself when that period
+      // is over.  The cancellation we sent to CCBill comes straight back here
+      // as a notification, and must not cut that period short.
+      $status = $subscription->get_status(); // 'active', 'on-hold', 'cancelled', 'pending-cancel', etc.
+      if ( in_array( $status, [ 'cancelled', 'pending-cancel', 'expired' ], true ) ) {
           if ( $transactionId ) {
               $subscription->update_meta_data( '_ccbill_cancel_transaction', $transactionId );
               $subscription->save();
@@ -4787,7 +4879,30 @@ function wc_gateway_ccbill_init(){
           status_header( 200 ); echo 'OK (already cancelled)'; return;
       }
       
-      if ( $subscription->can_be_updated_to( 'cancelled' ) ) {
+      // A Cancellation means CCBill has stopped billing, not that the period
+      // the customer already paid for is over - CCBill sends an Expiration for
+      // that.  So a cancellation made at CCBill is treated like one made in
+      // the store: Pending Cancellation until the end of the paid period.
+      $eventType = '';
+      foreach ( array( 'EventType', 'eventType', 'Action' ) as $eventKey ) {
+          if ( isset( $_REQUEST[ $eventKey ] ) ) {
+              $eventType = sanitize_text_field( $_REQUEST[ $eventKey ] );
+              break;
+          }
+      }
+      $isExpiration = stripos( $eventType, 'Expiration' ) !== false;
+
+      if ( ! $isExpiration && $subscription->can_be_updated_to( 'pending-cancel' ) ) {
+          $subscription->update_status(
+              'pending-cancel',
+              __( 'Cancellation received from CCBill: billing has been cancelled at CCBill. The subscription stays available until the end of the period already paid for.', 'woocommerce-payment-gateway-ccbill' ),
+              true
+          );
+          $this->logMessage( 'ccbill | process_ccbill_cancellation_post | subscription ' . $subscription->get_id() . ' set to pending-cancel; removing sync flag from subscription meta data');
+          $subscription->delete_meta_data( '_ccbill_syncing', 1 );
+          $subscription->save();
+          return true; // Cancellation recorded; access runs to the end of the paid period
+      } else if ( $subscription->can_be_updated_to( 'cancelled' ) ) {
           $subscription->update_status(
               'cancelled',
               __( 'Cancellation received from CCBill: subscription cancelled at CCBill.', 'woocommerce-payment-gateway-ccbill' ),
@@ -4809,7 +4924,7 @@ function wc_gateway_ccbill_init(){
           return true; // Expiration successful
       } else {
           // Subscription cannot be updated to 'cancelled' (e.g., already canceled, expired)
-          error_log( "Subscription {$subscription_id} cannot be canceled or expired." );
+          $this->logMessage( 'ccbill | process_ccbill_cancellation_post | subscription ' . $subscription->get_id() . ' cannot be cancelled or expired from status ' . $status . '.' );
           $this->logMessage( 'ccbill | process_ccbill_cancellation_post | removing sync flag from subscription meta data');
           $subscription->delete_meta_data( '_ccbill_syncing', 1 );
           $subscription->save();
@@ -5016,9 +5131,9 @@ function wc_gateway_ccbill_init(){
       }
 
       echo '<div class="notice notice-warning"><p><strong>'
-         . esc_html__( 'CCBill: payment notifications are not yet authenticated', 'woocommerce-payment-gateway-ccbill' )
+         . esc_html__( 'CCBill: the IPN Security Token is not yet in use', 'woocommerce-payment-gateway-ccbill' )
          . '</strong><br />'
-         . esc_html__( 'Until the IPN Security Token is required, a forged notification can mark an order as paid. In the CCBill admin, set the Webhook URL (and any Background Post URL) on each subaccount to the tokenized URL shown in the', 'woocommerce-payment-gateway-ccbill' )
+         . esc_html__( 'Sale notifications are verified against your Salt, but renewal and cancellation notifications are only fully authenticated once the token is required. In the CCBill admin, set the Webhook URL (and any Background Post URL) on each subaccount to the tokenized URL shown in the', 'woocommerce-payment-gateway-ccbill' )
          . ' ' . $settingsLink . '. '
          . esc_html__( 'The requirement switches on automatically once a notification carrying the token has arrived from each subaccount.', 'woocommerce-payment-gateway-ccbill' )
          . ( empty( $status ) ? '' : '<br />' . esc_html( ucfirst( implode( '; ', $status ) ) ) . '.' )
